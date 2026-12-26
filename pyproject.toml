@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eegstates"
+version = "0.1.0"
+description = "Discovery of stable EEG control states: data pipeline (Phase 1)"
+requires-python = ">=3.10"
+dependencies = [
+    "mne>=1.6",
+    "numpy",
+    "scipy",
+    "pandas",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+download = ["moabb"]        # only used to fetch the BCI IV 2a .mat files
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["eegstates*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::FutureWarning", "error::DeprecationWarning:eegstates"]
