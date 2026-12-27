@@ -114,7 +114,7 @@ def test_calibration_rule_on_real_measurements():
         assert [lab for _, lab in labels] == want, name
         assert not warnings, (name, warnings)
     assert bnci2a.label_calibration_runs([(1.4, 99)])[0] == [("artifact", "eye_movements")]   # A04T
-    labels, warnings = bnci2a.label_calibration_runs([(5.0, 10), (4.5, 12), (1.0, 20)])
+    labels, warnings = bnci2a.label_calibration_runs([(5.0, 10), (4.5, 12), (1.0, 16)])
     assert len(warnings) == 2 and labels[2] == ("artifact", "eye_movements")
     assert bnci2a.label_calibration_runs([(1, 1), (1, 1)])[0] == [("none", "eog_unknown")] * 2
 

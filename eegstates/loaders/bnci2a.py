@@ -63,7 +63,11 @@ MIRRORS = [
 ALPHA_SITE = "POz"
 # Below these margins a calibration label is logged as uncertain.
 MIN_ALPHA_RATIO = 1.5
-MIN_EOG_RATIO = 2.0
+MIN_EOG_RATIO = 1.5
+# Eye movements are slow. A 1 Hz high-pass removed enough of them to halve the
+# gap between the eye-movement run and ordinary blinking, so the cut-off is
+# 0.5 Hz, the same as the wide-band copy the rule was checked against.
+EOG_HIGHPASS_HZ = 0.5
 
 
 # ----------------------------------------------------------------------------
@@ -127,7 +131,7 @@ def _alpha_and_eog(x: np.ndarray, fs: float) -> tuple[float, float]:
     poz = eeg[:, EEG_NAMES.index(ALPHA_SITE)] - eeg.mean(axis=1)
     f, p = welch(poz, fs, nperseg=int(2 * fs))
     alpha = float(p[(f >= 8) & (f <= 13)].mean())
-    sos = butter(2, 1.0, btype="highpass", fs=fs, output="sos")
+    sos = butter(2, EOG_HIGHPASS_HZ, btype="highpass", fs=fs, output="sos")
     eog = float(sosfiltfilt(sos, x[:, len(EEG_NAMES):], axis=0).std())
     return alpha, eog
 

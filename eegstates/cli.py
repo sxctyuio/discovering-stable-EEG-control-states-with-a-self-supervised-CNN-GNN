@@ -4,6 +4,8 @@
     python -m eegstates prep --dataset bnci2a --subjects 1 2
     python -m eegstates prep --dataset eegmmi --config configs/phase1.yaml
     python -m eegstates summary --dataset bnci2a
+    python -m eegstates baseline --dataset bnci2a --method kmeans --features riemann
+    python -m eegstates baseline --dataset bnci2a --method eegnet
 """
 
 from __future__ import annotations
@@ -100,10 +102,41 @@ def summary(dataset: str, cfg: Config) -> int:
     return 0
 
 
+def baseline(args, cfg: Config) -> int:
+    hint = "The baselines need extra packages. Install them with:  pip install -e '.[baselines]'"
+    try:
+        from .baselines import run_baseline
+    except ImportError as err:
+        print(f"{err}\n{hint}")
+        return 1
+
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    options = dict(seed=args.seed)
+    if args.method == "kmeans":
+        options["features"] = args.features
+    else:
+        options.update(epochs=args.epochs, device=args.device)
+    subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
+    try:
+        table = run_baseline(cfg.out_dir, args.dataset, args.method, role=args.role,
+                             subjects=subjects, results_dir=args.results_dir, **options)
+    except ImportError as err:
+        print(f"{err}\n{hint}")
+        return 1
+    shown = table.drop(columns=["features"], errors="ignore")
+    counts = [c for c in shown.columns if c == "k" or c == "best_epoch" or c.startswith("n_")]
+    shown[counts] = shown[counts].round().astype("Int64")
+    with pd.option_context("display.width", 200, "display.max_columns", 30,
+                           "display.float_format", "{:.3f}".format):
+        print(shown.to_string(index=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary"):
+    for name in ("prep", "summary", "baseline"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -112,6 +145,17 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--subjects", type=int, nargs="+", default=None)
             p.add_argument("--raw-dir", default=None,
                            help="use only the files in this folder; never download")
+        if name == "baseline":
+            p.add_argument("--method", required=True, choices=["kmeans", "eegnet"])
+            p.add_argument("--features", default="bandpower", choices=["bandpower", "riemann"],
+                           help="kmeans only")
+            p.add_argument("--role", default="train", choices=["train", "test", "all"],
+                           help="which subjects to score; held-out ones only with 'test' or 'all'")
+            p.add_argument("--subjects", type=int, nargs="+", default=None)
+            p.add_argument("--epochs", type=int, default=150, help="eegnet only")
+            p.add_argument("--device", default="auto", help="eegnet only: auto, cpu, mps, cuda")
+            p.add_argument("--seed", type=int, default=0)
+            p.add_argument("--results-dir", default="results/baselines")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -122,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.raw_dir:
             cfg.datasets[args.dataset].raw_dir = args.raw_dir
         return prep(args.dataset, cfg, args.subjects)
+    if args.command == "baseline":
+        return baseline(args, cfg)
     return summary(args.dataset, cfg)
 
 

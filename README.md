@@ -12,11 +12,12 @@ three sources into one on-disk format:
 ## Install
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev,baselines]"
 pytest
 ```
 
-The tests take about 10 s and build a tiny simulated dataset. (Commands here
+The tests take about 20 s and build a tiny simulated dataset. `baselines` adds
+scikit-learn and PyTorch; without PyTorch the EEGNet test is skipped. (Commands here
 carry no trailing `# comments`: zsh passes those to the program when pasted.)
 
 ## Run
@@ -114,6 +115,47 @@ sphere), projected to the 2a electrodes through a lead field.
 - Three signal-to-noise levels (-12, -6, 0 dB), two subjects each. Session 2
   has new noise, a different background level and per-electrode gain changes.
 
+## Baselines
+
+Both work per subject, fit on the first session and score on the second, on the
+windows discovery will use (cued, inside one segment, past the first second
+after the cue). Class labels are only used to score.
+
+```bash
+python -m eegstates baseline --dataset bnci2a --method kmeans --features bandpower
+python -m eegstates baseline --dataset bnci2a --method kmeans --features riemann
+python -m eegstates baseline --dataset bnci2a --method eegnet
+```
+
+- **`kmeans`** is the unsupervised bar for Gate B: hand-made features
+  (`bandpower`: log power in four bands per electrode; `riemann`: covariance
+  matrices in tangent space), standardized, reduced to 20 components, clustered
+  with one cluster per class.
+- **`eegnet`** is the supervised pipeline check. If it is at chance, something
+  upstream (labels, cue timing, filtering) is broken. It trains on 80 % of the
+  first session's trials, picks the epoch with the best score on the other
+  20 %, and is tested on the second session. About 150 epochs per subject.
+
+Columns:
+
+| Column | Meaning |
+| --- | --- |
+| `fit_ari`, `fit_nmi` | Agreement between clusters and hidden classes in session 1 (0 = none, 1 = perfect) |
+| `fit_acc` | Accuracy under the best cluster-to-class assignment |
+| `chance_acc` | The same with shuffled labels. Above 1/k, because the assignment is picked after seeing the labels |
+| `test_ari`, `test_nmi` | Session 2 windows assigned to session 1's clusters |
+| `test_acc` | Session 2 accuracy with session 1's cluster-to-class assignment kept fixed: does the state replicate? |
+| `test_trial_acc` | EEGNet only: a trial's windows averaged before deciding |
+
+Only the `train` subjects are scored unless you pass `--role test` (or `all`),
+so the held-out subjects stay unseen until the method is frozen. `--role test`
+gives the reference numbers for Gate B. Results are saved under
+`results/baselines/`.
+
+On the simulated data the `riemann` baseline tracks the planted signal-to-noise
+level (adjusted Rand index about 0.7 at 0 dB, 0.3-0.5 at -6 dB, 0.1-0.2 at
+-12 dB), and `bandpower` stays near 0.15 throughout.
+
 ## BCI IV 2a calibration runs
 
 Each session opens with three runs without trials: eyes open, eyes closed and
@@ -140,10 +182,12 @@ subject was told to do.
 - Tested here: the whole pipeline on the simulated dataset, including that
   every planted state shows up at its own electrode and frequency after
   preprocessing; both real-dataset loaders on fake files written in the real
-  formats; the calibration rule against measurements from the real 2a files.
-- Tested on real data: BCI IV 2a, all 9 subjects process cleanly (95,659
-  windows); subject 1 checked in detail (288 trials per session, four classes).
-- Not tested: `WindowStore.as_torch()`; the built-in 2a download (the mirror
-  itself works with `curl`); the PhysioNet download and its real files.
-  PhysioNet subject 88 is recorded at 128 Hz and is resampled like the rest;
-  add it to `datasets.eegmmi.exclude_subjects` if you would rather drop it.
+  formats; the calibration rule against measurements from the real 2a files;
+  both baselines on the simulated dataset.
+- Tested on real data: preprocessing of BCI IV 2a (9 subjects, 95,659 windows)
+  and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
+  eyes-closed labels of both confirmed from the signal.
+- Not tested: the baselines on real data; EEGNet on anything but a CPU;
+  `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
+  with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
+  like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

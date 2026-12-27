@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+baselines = ["scikit-learn", "torch"]   # torch only for the EEGNet baseline
+dev = ["pytest", "scikit-learn"]
 
 [tool.setuptools.packages.find]
 include = ["eegstates*"]
