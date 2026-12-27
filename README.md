@@ -12,24 +12,40 @@ three sources into one on-disk format:
 ## Install
 
 ```bash
-pip install -e ".[dev]"          # mne, numpy, scipy, pandas, pyyaml, pytest
-pip install moabb                # only needed to download BCI IV 2a
-pytest                           # ~10 s, builds a tiny simulated dataset
+pip install -e ".[dev]"
+pytest
 ```
+
+The tests take about 10 s and build a tiny simulated dataset. (Commands here
+carry no trailing `# comments`: zsh passes those to the program when pasted.)
 
 ## Run
 
 ```bash
-python -m eegstates prep --dataset sim                    # ~1 min, 0.7 GB
-python -m eegstates prep --dataset bnci2a                 # downloads 18 .mat files, writes ~1.7 GB
-python -m eegstates prep --dataset eegmmi                 # downloads ~3.4 GB, writes ~7 GB
+python -m eegstates prep --dataset sim
+python -m eegstates prep --dataset bnci2a
+python -m eegstates prep --dataset eegmmi
 python -m eegstates summary --dataset bnci2a
 ```
 
+| Dataset | Download | Written | Time |
+| --- | --- | --- | --- |
+| `sim` | none | 0.7 GB | about 1 min |
+| `bnci2a` | 18 files, 0.75 GB, kept in `data/raw/bnci2a` | about 1.8 GB | under 1 min once downloaded |
+| `eegmmi` | about 3.4 GB, kept in `~/mne_data` | about 7 GB | several minutes plus the download |
+
+BCI IV 2a files are fetched from bnci-horizon-2020.eu, falling back to the Graz
+server, and reused once they are in `data/raw/bnci2a`. To fetch them by hand:
+
+```bash
+mkdir -p data/raw/bnci2a
+for s in 1 2 3 4 5 6 7 8 9; do for k in T E; do curl -fL -o data/raw/bnci2a/A0${s}${k}.mat https://bnci-horizon-2020.eu/database/data-sets/001-2014/A0${s}${k}.mat; done; done
+```
+
 Useful options: `--subjects 1 2` to do a few subjects first, `--raw-dir DIR` to
-use files you already downloaded (`A01T.mat ...` for 2a, `S001/S001R01.edf ...`
-for PhysioNet), `--config configs/phase1.yaml` to change settings, `--out-dir`.
-A subject that fails (for example a broken download) is reported and skipped.
+use only the files in a folder and never download (`A01T.mat ...` for 2a,
+`S001/S001R01.edf ...` for PhysioNet), `--config configs/phase1.yaml` to change
+settings, `--out-dir`. A subject that fails is reported and skipped.
 
 ## What it writes
 
@@ -40,7 +56,7 @@ data/processed/<dataset>/
   config.json            the settings used
   ground_truth.json      sim only: everything that was planted
   sub-003/ses-T/
-    meta.json            channel names and positions, rates, normalization
+    meta.json            channel names and positions, rates, normalization, loader notes
     run-04_enc.npy       encoder copy   (EEG channels x samples, float32)
     run-04_wide.npy      wide-band copy (EEG then EOG channels x samples, float32)
     run-04_segments.csv  what happened when
@@ -98,18 +114,36 @@ sphere), projected to the 2a electrodes through a lead field.
 - Three signal-to-noise levels (-12, -6, 0 dB), two subjects each. Session 2
   has new noise, a different background level and per-electrode gain changes.
 
+## BCI IV 2a calibration runs
+
+Each session opens with three runs without trials: eyes open, eyes closed and
+eye movements. They are labelled from their signal, not their position in the
+file, because the files do not follow the documented order or lengths:
+
+- `eye_movements`: the run with the largest EOG amplitude.
+- `eyes_closed`: of the other two, the one with more alpha (8-13 Hz) at POz.
+- `eyes_open`: the remaining one.
+
+On the real data the eye-movement run is always the third, and the high-alpha
+run is the first in 16 of 17 sessions (the second for subject 3, session T).
+Subject 4's first session has a single calibration run, the eye movements.
+`prep` logs each decision with its numbers and the alpha level of the trial
+runs for comparison, and saves them under `run_notes` in `meta.json`. A
+decision with a thin margin is logged as a warning.
+
+These labels say what the signal looks like, which is what the rest model
+needs (the eyes are open during trials). They are not a record of what the
+subject was told to do.
+
 ## What has and has not been tested
 
-- Tested: the whole pipeline on the simulated dataset, including that every
-  planted state shows up at its own electrode and frequency after
-  preprocessing; both real-dataset loaders on full-size fake files written in
-  the real formats (2a `.mat`, PhysioNet EDF with the dotted channel names).
-- Not tested: `WindowStore.as_torch()` (no torch where this was written), and
-  the real downloads. Two things to look at on the first real run:
-  1. `summary --dataset bnci2a` should show `rest / eyes_open`,
-     `rest / eyes_closed` and `artifact / eye_movements` windows. They come from
-     the three trial-free runs that open each session, labelled by their order
-     in the file. A session with a different number of such runs is labelled
-     `eog_unknown` and logged (A04T is expected to have one: eye movements).
-  2. PhysioNet subject 88 is recorded at 128 Hz. It is resampled like the rest;
-     add it to `datasets.eegmmi.exclude_subjects` if you would rather drop it.
+- Tested here: the whole pipeline on the simulated dataset, including that
+  every planted state shows up at its own electrode and frequency after
+  preprocessing; both real-dataset loaders on fake files written in the real
+  formats; the calibration rule against measurements from the real 2a files.
+- Tested on real data: BCI IV 2a, all 9 subjects process cleanly (95,659
+  windows); subject 1 checked in detail (288 trials per session, four classes).
+- Not tested: `WindowStore.as_torch()`; the built-in 2a download (the mirror
+  itself works with `curl`); the PhysioNet download and its real files.
+  PhysioNet subject 88 is recorded at 128 Hz and is resampled like the rest;
+  add it to `datasets.eegmmi.exclude_subjects` if you would rather drop it.

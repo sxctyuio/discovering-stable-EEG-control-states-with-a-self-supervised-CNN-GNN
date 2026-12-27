@@ -148,5 +148,6 @@ def preprocess_session(recordings: list[Recording], cfg: Config) -> pd.DataFrame
         norm=dict(mode=cfg.encoder_copy.normalize, center_uv=center.tolist(), scale_uv=scale.tolist()),
         encoder_copy=vars(cfg.encoder_copy), wide_copy=vars(cfg.wide_copy), window=vars(cfg.window),
         runs=run_meta,
+        run_notes={r.run: r.notes for r in recordings if r.notes},
     ), indent=1))
     return windows

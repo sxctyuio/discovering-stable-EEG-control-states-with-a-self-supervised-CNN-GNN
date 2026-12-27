@@ -47,7 +47,7 @@ class WideCopyCfg:
 class DatasetCfg:
     subjects: list[int] | None = None      # None = every subject in the dataset
     exclude_subjects: list[int] = field(default_factory=list)
-    raw_dir: str | None = None             # already-downloaded files; None = fetch
+    raw_dir: str | None = None             # use only the files in this folder; None = fetch
     line_freq: float = 50.0
     save_wide: bool = True                 # also write the wide-band copy
     # Subjects held out for discovery (session 1) and the final test (session 2).
@@ -88,6 +88,7 @@ def _default_datasets() -> dict[str, DatasetCfg]:
 @dataclass
 class Config:
     out_dir: str = "data/processed"
+    download_dir: str = "data/raw"          # where fetched raw files are kept
     seed: int = 0
     window: WindowCfg = field(default_factory=WindowCfg)
     encoder_copy: EncoderCopyCfg = field(default_factory=EncoderCopyCfg)

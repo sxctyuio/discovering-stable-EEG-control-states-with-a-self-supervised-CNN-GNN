@@ -16,7 +16,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-download = ["moabb"]        # only used to fetch the BCI IV 2a .mat files
 dev = ["pytest"]
 
 [tool.setuptools.packages.find]

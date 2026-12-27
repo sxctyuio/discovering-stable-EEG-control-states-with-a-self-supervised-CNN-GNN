@@ -1,5 +1,6 @@
 # Phase 1 settings. Every key is optional; these are the defaults.
 out_dir: data/processed
+download_dir: data/raw   # fetched raw files are kept here and reused
 seed: 0
 
 window:
@@ -21,7 +22,7 @@ datasets:
   bnci2a:
     line_freq: 50.0
     n_test_subjects: 3   # drawn with `seed`; or list them under test_subjects
-    raw_dir: null        # folder holding A01T.mat ... A09E.mat, or null to download
+    raw_dir: null        # null: use/download into <download_dir>/bnci2a
   eegmmi:
     line_freq: 60.0
     val_fraction: 0.1

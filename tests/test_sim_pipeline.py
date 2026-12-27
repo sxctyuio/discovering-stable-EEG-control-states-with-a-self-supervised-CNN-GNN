@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from scipy.signal import welch
 
-from eegstates.cli import prep
+from eegstates.cli import main, prep
 from eegstates.store import WindowStore
 
 
@@ -80,3 +80,8 @@ def test_planted_signals_survive_preprocessing(cfg):
     eyes, _ = windows(wide, "session == '1' and label == 'eye_movements' and pure and not post_cue")
     e1, e3 = wnames.index("EOG1"), wnames.index("EOG3")
     assert (eyes[:, e3] - eyes[:, e1]).std() > 10 * (wrest[:, e3] - wrest[:, e1]).std()
+
+
+def test_summary_without_data_says_what_to_run(cfg, capsys):
+    assert main(["summary", "--dataset", "bnci2a", "--out-dir", cfg.out_dir]) == 1
+    assert "prep --dataset bnci2a" in capsys.readouterr().out

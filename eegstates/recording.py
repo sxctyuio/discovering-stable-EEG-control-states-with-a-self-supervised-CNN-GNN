@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mne
 import pandas as pd
@@ -43,6 +43,7 @@ class Recording:
     raw: mne.io.BaseRaw    # EEG (+ optional EOG) channels in volts, montage set
     segments: pd.DataFrame
     line_freq: float
+    notes: dict = field(default_factory=dict)   # loader decisions, saved to meta.json
 
     @property
     def duration_s(self) -> float:

@@ -81,8 +81,13 @@ def prep(dataset: str, cfg: Config, subjects: list[int] | None = None) -> int:
     return 1 if failed else 0
 
 
-def summary(dataset: str, cfg: Config) -> None:
-    w = read_windows(Path(cfg.out_dir) / dataset / "windows.csv")
+def summary(dataset: str, cfg: Config) -> int:
+    path = Path(cfg.out_dir) / dataset / "windows.csv"
+    if not path.exists():
+        print(f"No processed data for '{dataset}' at {path}.\n"
+              f"Run this first:  python -m eegstates prep --dataset {dataset}")
+        return 1
+    w = read_windows(path)
     print(f"{dataset}: {len(w)} windows, {w['subject'].nunique()} subjects")
     print("\nsubjects per split")
     print(w.groupby("split")["subject"].nunique().to_string())
@@ -92,6 +97,7 @@ def summary(dataset: str, cfg: Config) -> None:
     print("\nusable windows (pure, not post-cue) by kind and label")
     print(usable.groupby(["kind", "label"]).size().to_string())
     print(f"\ntask-free windows (for the rest model): {int(w['task_free'].sum())}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -104,7 +110,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--out-dir", default=None)
         if name == "prep":
             p.add_argument("--subjects", type=int, nargs="+", default=None)
-            p.add_argument("--raw-dir", default=None, help="folder with already-downloaded files")
+            p.add_argument("--raw-dir", default=None,
+                           help="use only the files in this folder; never download")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -115,8 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.raw_dir:
             cfg.datasets[args.dataset].raw_dir = args.raw_dir
         return prep(args.dataset, cfg, args.subjects)
-    summary(args.dataset, cfg)
-    return 0
+    return summary(args.dataset, cfg)
 
 
 if __name__ == "__main__":

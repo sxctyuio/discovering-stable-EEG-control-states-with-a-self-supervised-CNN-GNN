@@ -1,11 +1,23 @@
 """BCI Competition IV dataset 2a (BNCI 2014-001), read from the .mat release.
 
 Each subject has two files, A0xT.mat and A0xE.mat, one per recording day.
-A file holds a list of runs. Runs without trials are the EOG calibration block
+A file holds a list of runs. Runs without trials are the calibration block
 that opens each session (eyes open, eyes closed, eye movements); MOABB's own
 loader drops those, which is why this module reads the .mat files directly:
 the eyes-open run feeds the rest model and the eye-movement run is the known
 positive for the artifact veto.
+
+The calibration runs are labelled from their signal, not their position in
+the file. The dataset description gives the order as open, closed, movements
+with lengths of 2, 1 and 1 minutes; the files do not follow it (the runs are
+80-170 s long, and the high-alpha run comes first in 16 of the 17 sessions
+that have three runs). So, per session:
+
+    eye_movements  the run with the largest EOG amplitude
+    eyes_closed    of the other two, the one with more alpha (8-13 Hz) at POz
+    eyes_open      the remaining one
+
+The decision and the numbers behind it are logged and saved in meta.json.
 
 Trial timing, from the dataset description:
     0 s  fixation cross and beep
@@ -16,11 +28,14 @@ Trial timing, from the dataset description:
 from __future__ import annotations
 
 import logging
+import shutil
+import urllib.request
 from pathlib import Path
 
 import mne
 import numpy as np
 from scipy.io import loadmat
+from scipy.signal import butter, sosfiltfilt, welch
 
 from ..montage import montage_1005
 from ..recording import Recording, make_segments
@@ -40,9 +55,54 @@ FALLBACK_CLASSES = ["left_hand", "right_hand", "feet", "tongue"]
 FIXATION_S = 2.0
 IMAGERY_S = 4.0
 
+# Tried in order. Both serve the same files.
+MIRRORS = [
+    "https://bnci-horizon-2020.eu/database/data-sets/001-2014/",
+    "https://lampx.tugraz.at/~bci/database/001-2014/",
+]
+ALPHA_SITE = "POz"
+# Below these margins a calibration label is logged as uncertain.
+MIN_ALPHA_RATIO = 1.5
+MIN_EOG_RATIO = 2.0
 
-def session_files(subject: int, raw_dir: str | None = None) -> dict[str, Path]:
-    """Paths of the T and E files, downloading them through MOABB if needed."""
+
+# ----------------------------------------------------------------------------
+# files
+# ----------------------------------------------------------------------------
+
+def _download(name: str, dest_dir: Path, mirrors: list[str] | None = None) -> Path:
+    """Fetch one file into dest_dir, trying each mirror in turn."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest, tmp = dest_dir / name, dest_dir / (name + ".part")
+    errors = []
+    for base in mirrors or MIRRORS:
+        url = base + name
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "eegstates"})
+            with urllib.request.urlopen(request, timeout=60) as response, open(tmp, "wb") as f:
+                shutil.copyfileobj(response, f)
+            with open(tmp, "rb") as f:
+                if not f.read(6) == b"MATLAB":
+                    raise OSError("downloaded file is not a MATLAB file")
+            tmp.replace(dest)
+            log.info("downloaded %s", url)
+            return dest
+        except Exception as err:  # try the next mirror
+            errors.append(f"{url}: {type(err).__name__}: {err}")
+            tmp.unlink(missing_ok=True)
+    raise ConnectionError(
+        f"could not download {name}:\n  " + "\n  ".join(errors)
+        + f"\nDownload it by hand into {dest_dir} and run again."
+    )
+
+
+def session_files(subject: int, raw_dir: str | None = None,
+                  cache_dir: str | Path = "data/raw/bnci2a") -> dict[str, Path]:
+    """Paths of the T and E files.
+
+    raw_dir set: use exactly those files, never download.
+    Otherwise:   use the copy in cache_dir, downloading it there if missing.
+    """
     names = {s: f"A{subject:02d}{s}.mat" for s in SESSIONS}
     if raw_dir is not None:
         paths = {s: Path(raw_dir) / n for s, n in names.items()}
@@ -50,31 +110,54 @@ def session_files(subject: int, raw_dir: str | None = None) -> dict[str, Path]:
         if missing:
             raise FileNotFoundError(f"missing BCI IV 2a files: {missing}")
         return paths
-    try:
-        from moabb.datasets import BNCI2014_001
-    except ImportError as err:  # pragma: no cover - depends on the install
-        raise ImportError(
-            "Downloading BCI IV 2a needs MOABB (pip install moabb). "
-            "Or download A0xT.mat / A0xE.mat yourself and set datasets.bnci2a.raw_dir."
-        ) from err
-    found = [Path(p) for p in BNCI2014_001().data_path(subject)]
-    paths = {}
-    for s, n in names.items():
-        match = [p for p in found if p.name == n]
-        if not match:
-            raise FileNotFoundError(f"MOABB did not return {n} (got {found})")
-        paths[s] = match[0]
-    return paths
+    cache = Path(cache_dir)
+    return {s: cache / n if (cache / n).exists() else _download(n, cache) for s, n in names.items()}
 
 
-def _eog_run_labels(n_eog_runs: int) -> list[tuple[str, str]]:
-    """(kind, label) for the trial-free runs, in file order."""
-    if n_eog_runs == 3:
-        return [("rest", "eyes_open"), ("rest", "eyes_closed"), ("artifact", "eye_movements")]
-    if n_eog_runs == 1:
-        # The dataset description says A04T's EOG block holds only eye movements.
-        return [("artifact", "eye_movements")]
-    return [("none", "eog_unknown")] * n_eog_runs
+# ----------------------------------------------------------------------------
+# calibration runs
+# ----------------------------------------------------------------------------
+
+def _alpha_and_eog(x: np.ndarray, fs: float) -> tuple[float, float]:
+    """Alpha power at POz (uV^2/Hz, common average reference) and EOG RMS (uV).
+
+    x is one run as stored: samples x 25 channels, microvolts.
+    """
+    eeg = x[:, : len(EEG_NAMES)]
+    poz = eeg[:, EEG_NAMES.index(ALPHA_SITE)] - eeg.mean(axis=1)
+    f, p = welch(poz, fs, nperseg=int(2 * fs))
+    alpha = float(p[(f >= 8) & (f <= 13)].mean())
+    sos = butter(2, 1.0, btype="highpass", fs=fs, output="sos")
+    eog = float(sosfiltfilt(sos, x[:, len(EEG_NAMES):], axis=0).std())
+    return alpha, eog
+
+
+def label_calibration_runs(stats: list[tuple[float, float]]) -> tuple[list[tuple[str, str]], list[str]]:
+    """(kind, label) per trial-free run from its (alpha, EOG) pair, plus warnings."""
+    n = len(stats)
+    if n == 1:
+        # The dataset description says A04T's block holds only eye movements.
+        return [("artifact", "eye_movements")], []
+    if n != 3:
+        return [("none", "eog_unknown")] * n, [f"{n} runs without trials, expected 3 or 1"]
+    alpha = [s[0] for s in stats]
+    eog = [s[1] for s in stats]
+    move = int(np.argmax(eog))
+    others = [i for i in range(3) if i != move]
+    closed = max(others, key=lambda i: alpha[i])
+    opened = next(i for i in others if i != closed)
+
+    labels: list[tuple[str, str]] = [("", "")] * 3
+    labels[move] = ("artifact", "eye_movements")
+    labels[closed] = ("rest", "eyes_closed")
+    labels[opened] = ("rest", "eyes_open")
+
+    warnings = []
+    if alpha[closed] < MIN_ALPHA_RATIO * alpha[opened]:
+        warnings.append(f"eyes open/closed uncertain: alpha {alpha[closed]:.1f} vs {alpha[opened]:.1f}")
+    if eog[move] < MIN_EOG_RATIO * max(eog[i] for i in others):
+        warnings.append(f"eye-movement run uncertain: EOG {eog[move]:.0f} vs {max(eog[i] for i in others):.0f} uV")
+    return labels, warnings
 
 
 def _class_names(run) -> list[str]:
@@ -82,23 +165,34 @@ def _class_names(run) -> list[str]:
     return names if len(names) == 4 else FALLBACK_CLASSES
 
 
+# ----------------------------------------------------------------------------
+# sessions
+# ----------------------------------------------------------------------------
+
 def load_session(path: str | Path, subject: int, session: str, line_freq: float = 50.0) -> list[Recording]:
-    """Every run in one .mat file as a Recording, EOG runs included."""
+    """Every run in one .mat file as a Recording, calibration runs included."""
     mat = loadmat(str(path), struct_as_record=False, squeeze_me=True)
     runs = list(np.atleast_1d(mat["data"]))
-    is_eog = [np.size(r.trial) == 0 for r in runs]
-    eog_labels = iter(_eog_run_labels(sum(is_eog)))
-    if sum(is_eog) not in (1, 3):
-        log.warning(
-            "%s: found %d runs without trials, expected 3 (or 1); labelled eog_unknown",
-            Path(path).name, sum(is_eog),
-        )
+    data = [np.asarray(r.X, dtype=float) for r in runs]
+    is_cal = [np.size(r.trial) == 0 for r in runs]
+    stats = [_alpha_and_eog(x, float(r.fs)) for x, r in zip(data, runs)]
+
+    cal_idx = [i for i, c in enumerate(is_cal) if c]
+    cal_labels, warnings = label_calibration_runs([stats[i] for i in cal_idx])
+    trial_alpha = [stats[i][0] for i, c in enumerate(is_cal) if not c]
+    trial_alpha = float(np.mean(trial_alpha)) if trial_alpha else float("nan")
+    tag = Path(path).stem
+    if cal_idx:
+        parts = [f"{i:02d} {cal_labels[k][1]} (alpha {stats[i][0]:.1f}, EOG {stats[i][1]:.0f} uV)"
+                 for k, i in enumerate(cal_idx)]
+        log.info("%s calibration runs: %s; alpha in trial runs %.1f", tag, ", ".join(parts), trial_alpha)
+    for w in warnings:
+        log.warning("%s: %s", tag, w)
 
     recordings: list[Recording] = []
     trial_no = 0
-    for run_idx, run in enumerate(runs):
+    for run_idx, (run, x) in enumerate(zip(runs, data)):
         fs = float(run.fs)
-        x = np.asarray(run.X, dtype=float)
         if x.shape[1] != len(EEG_NAMES) + len(EOG_NAMES):
             raise ValueError(f"{Path(path).name} run {run_idx}: expected 25 channels, got {x.shape[1]}")
         info = mne.create_info(EEG_NAMES + EOG_NAMES, fs, ["eeg"] * 22 + ["eog"] * 3)
@@ -106,11 +200,16 @@ def load_session(path: str | Path, subject: int, session: str, line_freq: float 
         raw.set_montage(montage_1005(), verbose="ERROR")
         duration = x.shape[0] / fs
 
-        rows = []
-        if is_eog[run_idx]:
-            kind, label = next(eog_labels)
+        rows, notes = [], {}
+        if is_cal[run_idx]:
+            kind, label = cal_labels[cal_idx.index(run_idx)]
             rows.append(dict(onset_s=0.0, duration_s=duration, kind=kind, label=label,
                              trial=-1, cue_s=np.nan, flag=0))
+            notes = dict(
+                label=label, labelled_by="signal" if len(cal_idx) == 3 else "run count",
+                alpha_poz=round(stats[run_idx][0], 3), eog_rms_uv=round(stats[run_idx][1], 2),
+                trial_runs_alpha_poz=round(trial_alpha, 3), warnings=warnings,
+            )
         else:
             starts = (np.atleast_1d(run.trial).astype(int) - 1) / fs  # 1-based samples
             y = np.atleast_1d(run.y).astype(int)
@@ -134,7 +233,7 @@ def load_session(path: str | Path, subject: int, session: str, line_freq: float 
 
         recordings.append(Recording(
             dataset=NAME, subject=f"{subject:03d}", session=session, run=f"{run_idx:02d}",
-            raw=raw, segments=make_segments(rows), line_freq=line_freq,
+            raw=raw, segments=make_segments(rows), line_freq=line_freq, notes=notes,
         ))
     return recordings
 
@@ -142,5 +241,6 @@ def load_session(path: str | Path, subject: int, session: str, line_freq: float 
 def iter_sessions(subject: int, cfg):
     """Yield (session name, recordings) for one subject."""
     ds = cfg.datasets[NAME]
-    for session, path in session_files(subject, ds.raw_dir).items():
+    paths = session_files(subject, ds.raw_dir, Path(cfg.download_dir) / NAME)
+    for session, path in paths.items():
         yield session, load_session(path, subject, session, ds.line_freq)
