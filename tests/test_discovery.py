@@ -1,0 +1,122 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from eegstates import discovery
+from eegstates.artifacts import artifact_features, outer_ring
+from eegstates.cli import main, prep
+from eegstates.loaders.bnci2a import EEG_NAMES, EOG_NAMES
+from eegstates.loaders.sim import ARTIFACT_CLASSES, STATES
+from eegstates.store import WindowStore
+
+
+def _positions():
+    import mne
+    from eegstates.montage import montage_1005
+    info = mne.create_info(EEG_NAMES, 250.0, "eeg")
+    info.set_montage(montage_1005(), verbose="ERROR")
+    return {ch["ch_name"]: ch["loc"][:3].tolist() for ch in info["chs"]}
+
+
+def test_artifact_features_respond_to_what_they_name():
+    rng = np.random.default_rng(0)
+    pos, fs, t = _positions(), 250.0, np.arange(500) / 250.0
+    x = rng.standard_normal((4, 25, 500)) * 5
+    x[1, 22:] += 200 * np.sign(np.sin(2 * np.pi * 0.8 * t)) * np.array([[-1], [0], [1]])   # saccades
+    x[2, :22] += 40 * rng.standard_normal((22, 500))                                        # broadband muscle
+    x[3, EEG_NAMES.index("C3")] += 30 * np.sin(2 * np.pi * 11 * t)                          # a brain rhythm
+    f, names, high = artifact_features(x, fs, EEG_NAMES, EOG_NAMES, pos)
+    assert f.shape == (4, len(names)) and high.shape == (4, 22) and np.isfinite(f).all()
+    col = names.index
+
+    assert f[1, col("eog_rms_EOG1-EOG3")] - f[0, col("eog_rms_EOG1-EOG3")] > 2
+    assert f[2, col("muscle_ring_mean")] - f[0, col("muscle_ring_mean")] > 2
+    # an 11 Hz rhythm is not an artifact: no feature may move much because of it
+    assert np.abs(f[3] - f[0]).max() < 1.0
+
+    ring = [EEG_NAMES[i] for i in outer_ring(pos, EEG_NAMES)]
+    assert "Cz" not in ring and {"C5", "C6", "POz"} <= set(ring)
+
+    # without EOG channels, slow frontal power stands in when the cap has frontal-pole sites
+    names64 = ["Fp1", "Fp2", "Cz", "Pz"]
+    pos64 = {n: p for n, p in zip(names64, [[-.03, .1, 0], [.03, .1, 0], [0, 0, .1], [0, -.07, .08]])}
+    f2, n2, _ = artifact_features(rng.standard_normal((3, 4, 320)), 160.0, names64, [], pos64)
+    assert n2[0] == "frontal_slow_power" and f2.shape == (3, len(n2))
+
+
+def _session(runs, starts, post_cue):
+    w = pd.DataFrame(dict(run=runs, start_s=starts, post_cue=post_cue, task_free=True, label="",
+                          kind="rest", trial=-1, pure=True))
+    n = len(w)
+    return discovery.Session("1", w, np.zeros((n, 3)), np.zeros((n, 4)), None, None, ["a"], 0.5, 2.0)
+
+
+def test_episodes_are_unbroken_stretches():
+    s = _session(["00"] * 6 + ["01"] * 3, [0, .5, 1, 1.5, 3.0, 3.5, 0, .5, 1], [False] * 9)
+    assign = np.array([0, 0, 0, -1, 0, 0, 0, 1, 1])
+    e = discovery.episodes(s, assign)
+    # 3 in a row, a rest window, 2 after a gap in time, then a new run starts a new stretch
+    assert e[["cluster", "run", "n"]].values.tolist() == [
+        [0, "00", 3], [-1, "00", 1], [0, "00", 2], [0, "01", 1], [1, "01", 2]]
+    assert e["span_s"].tolist() == [3.0, 2.0, 2.5, 2.0, 2.5]
+
+
+def test_cv_auc():
+    rng = np.random.default_rng(0)
+    y = np.repeat([0, 1], 200)
+    groups = np.tile(np.repeat(["a", "b", "c", "d"], 50), 2)
+    separable = rng.standard_normal((400, 3)) + 3 * y[:, None]
+    assert discovery.cv_auc(separable, y, groups, 0) > 0.95
+    assert 0.35 < discovery.cv_auc(rng.standard_normal((400, 3)), y, groups, 0) < 0.65
+    assert np.isnan(discovery.cv_auc(separable[:210], y[:210], groups[:210], 0))    # 10 positives
+    # a class confined to one run still gets a score (falls back to stratified folds)
+    one_run = np.where(y == 1, "z", groups)
+    assert discovery.cv_auc(separable, y, one_run, 0) > 0.95
+
+
+@pytest.fixture
+def sim_data(cfg):
+    cfg.sim.n_runs = 2
+    cfg.sim.trials_per_class = 8
+    assert prep("sim", cfg) == 0
+    return cfg
+
+
+def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, tmp_path, capsys):
+    cfg = sim_data
+    clusters, summary = discovery.discover_subject(
+        WindowStore(cfg.out_dir, "sim"), "001", discovery.DiscoveryConfig())
+
+    jaw = clusters[clusters.top_tag == "jaw_clench"]
+    assert len(jaw) == 1 and jaw.purity.iloc[0] > 0.7
+    # the jaw clench is everything a control state should be, except that it is muscle
+    assert jaw.sustained.iloc[0] and jaw.replicated.iloc[0] and not jaw.candidate.iloc[0]
+    assert "decodable" in jaw.veto.iloc[0] and "spectrum" in jaw.veto.iloc[0]
+    assert jaw.peak.iloc[0].startswith("gamma@")
+
+    candidates = clusters[clusters.candidate]
+    assert len(candidates) >= 1
+    assert set(candidates.top_tag) <= set(STATES) and (candidates.veto == "").all()
+    assert not clusters[clusters.top_tag.isin(ARTIFACT_CLASSES)].candidate.any()
+    # no cortical cluster is vetoed
+    cortical = clusters[clusters.top_tag.isin(list(STATES))]
+    assert len(cortical) >= 2 and (cortical.veto == "").all()
+    assert summary["ari_s1"] > 0.3 and summary["ari_s2"] > 0.3
+    assert summary["artifact_vetoed"].split("/")[0] == summary["artifact_vetoed"].split("/")[1]
+
+    code = main(["discover", "--dataset", "sim", "--out-dir", cfg.out_dir,
+                 "--results-dir", str(tmp_path / "res")])
+    out = capsys.readouterr().out
+    assert code == 0 and "jaw_clench" in out and "per subject" in out
+    saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
+    assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()
+
+
+def test_discovery_without_a_wide_copy_skips_the_artifact_checks(sim_data):
+    cfg = sim_data
+    cfg.datasets["sim"].save_wide = False
+    cfg.out_dir = cfg.out_dir + "_nowide"
+    assert prep("sim", cfg, subjects=[1]) == 0
+    clusters, _ = discovery.discover_subject(WindowStore(cfg.out_dir, "sim"), "001", discovery.DiscoveryConfig())
+    assert clusters.auc_art_rest.isna().all() and clusters.hf_ratio.isna().all()
+    assert clusters.eye_sim.notna().any() and clusters.cue_enrich.notna().all()

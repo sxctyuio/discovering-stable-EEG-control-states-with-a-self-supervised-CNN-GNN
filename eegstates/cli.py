@@ -6,6 +6,7 @@
     python -m eegstates summary --dataset bnci2a
     python -m eegstates baseline --dataset bnci2a --method kmeans --features riemann
     python -m eegstates baseline --dataset bnci2a --method eegnet
+    python -m eegstates discover --dataset bnci2a
 """
 
 from __future__ import annotations
@@ -133,10 +134,42 @@ def baseline(args, cfg: Config) -> int:
     return 0
 
 
+CLUSTER_COLUMNS = ["subject", "cluster", "n", "span_s", "n_episodes", "s2_share_ratio", "s2_span_s",
+                   "auc_art_rest", "auc_art_others", "auc_clean", "eye_sim", "hf_ratio", "cue_enrich",
+                   "peak", "veto", "sustained", "replicated", "candidate", "top_tag", "purity"]
+
+
+def discover(args, cfg: Config) -> int:
+    try:
+        from .discovery import DiscoveryConfig, run_discovery
+    except ImportError as err:
+        print(f"{err}\nDiscovery needs scikit-learn. Install it with:  pip install -e '.[baselines]'")
+        return 1
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    dcfg = DiscoveryConfig(k=args.k, novelty_percentile=args.novelty_percentile,
+                           n_components=args.components, min_run_s=args.min_run_s, seed=args.seed)
+    subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
+    clusters, table = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                                    results_dir=args.results_dir, cfg=dcfg)
+    mean = table.mean(numeric_only=True).to_dict()
+    mean.update(subject="mean")
+    table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
+    table[["k", "n_candidates"]] = table[["k", "n_candidates"]].round().astype("Int64")
+    with pd.option_context("display.width", 250, "display.max_columns", 40,
+                           "display.float_format", "{:.2f}".format):
+        if len(clusters):
+            print("\nclusters (fitted on the first session; s2_* are the second session)")
+            print(clusters[[c for c in CLUSTER_COLUMNS if c in clusters.columns]].to_string(index=False))
+        print("\nper subject")
+        print(table.fillna("").to_string(index=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline"):
+    for name in ("prep", "summary", "baseline", "discover"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -156,6 +189,17 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--device", default="auto", help="eegnet only: auto, cpu, mps, cuda")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/baselines")
+        if name == "discover":
+            p.add_argument("--role", default="train", choices=["train", "test", "all"],
+                           help="which subjects to run; held-out ones only with 'test' or 'all'")
+            p.add_argument("--subjects", type=int, nargs="+", default=None)
+            p.add_argument("--k", type=int, default=None, help="number of clusters; default: by silhouette")
+            p.add_argument("--novelty-percentile", type=float, default=95.0,
+                           help="rest windows beyond this percentile of distance count as novel")
+            p.add_argument("--components", type=int, default=20, help="PCA dimensions of the embedding")
+            p.add_argument("--min-run-s", type=float, default=3.0, help="median stretch needed for 'sustained'")
+            p.add_argument("--seed", type=int, default=0)
+            p.add_argument("--results-dir", default="results/discovery")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -168,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
         return prep(args.dataset, cfg, args.subjects)
     if args.command == "baseline":
         return baseline(args, cfg)
+    if args.command == "discover":
+        return discover(args, cfg)
     return summary(args.dataset, cfg)
 
 

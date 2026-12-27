@@ -156,6 +156,70 @@ On the simulated data the `riemann` baseline tracks the planted signal-to-noise
 level (adjusted Rand index about 0.7 at 0 dB, 0.3-0.5 at -6 dB, 0.1-0.2 at
 -12 dB), and `bandpower` stays near 0.15 throughout.
 
+## Discovery and the artifact veto
+
+```bash
+python -m eegstates discover --dataset bnci2a
+python -m eegstates discover --dataset sim --role all
+```
+
+Per subject, fitted on the first session and applied frozen to the second:
+
+1. Embed every window: covariance, tangent space (recentred on that session's
+   own rest), standardize, PCA to 20 dimensions. This stands in for the encoder.
+2. Leave out windows touching the first second after a cue.
+3. Rest model: a Gaussian on the rest embeddings. A window is novel when its
+   distance from rest exceeds the 95th percentile of held-back rest windows.
+4. Cluster the novel windows with k-means; the number of clusters is picked by
+   silhouette score unless `--k` is given.
+5. Score each cluster and run the veto.
+
+Unlike the k-means baseline, discovery is not told how many states there are
+or which windows are task, so expect its agreement scores to start lower.
+
+A cluster is a **candidate** control state when it is all of:
+
+| Property | Test | Columns |
+| --- | --- | --- |
+| Sustained | Median unbroken stretch of at least 3 s (three windows in a row) | `span_s` |
+| Replicated | At least 10 separate stretches, in at least half the runs; in session 2 its share is within 0.5x-2x and it is still sustained | `n_episodes`, `s2_share_ratio`, `s2_span_s` |
+| Not vetoed | None of the five checks below fires | `veto` |
+
+The veto column lists which checks fired:
+
+| Check | Fires when | Column |
+| --- | --- | --- |
+| `decodable` | Eye, muscle and movement features alone tell the cluster from rest, or from the other clusters (AUC above 0.7) | `auc_art_rest`, `auc_art_others` |
+| `cleaning` | The cluster stops separating from rest once everything those features explain is removed from the embedding (AUC below 0.7). Stands in for ICA cleaning | `auc_clean` |
+| `diffuse` | It never separated from rest in the first place: unusual windows with nothing in common | (saved as `auc_emb`) |
+| `eye` | Its band-power pattern resembles the eye-movement run's (similarity above 0.7) | `eye_sim` |
+| `spectrum` | Its largest difference from rest is above 30 Hz, not within 4-30 Hz | `hf_ratio` |
+| `cue` | It lives in the windows right after cues (more than twice the base rate) | `cue_enrich` |
+
+`peak` is the band and electrode where the cluster differs most from rest.
+`top_tag` and `purity` say what the cluster turned out to contain, and
+`ari_s1` / `ari_s2` are the agreement with the hidden labels on the same
+windows the baselines use. Those use labels and are for scoring only.
+
+The artifact features are deliberately taken from the EOG channels and from
+outside 4-30 Hz (power above 30 Hz, power below 3 Hz, kurtosis). A feature
+that touches the 4-30 Hz band "decodes" a genuine rhythm change and gets it
+vetoed.
+
+Thresholds are starting values: tune them on the `train` subjects with
+`--novelty-percentile`, `--k`, `--components` and `--min-run-s`, then freeze
+them before running `--role test`.
+
+On the simulated data (six subjects, default settings):
+
+- Every jaw-clench cluster (6 of 6) is sustained and replicated, and is vetoed.
+  Every eye-movement cluster is vetoed. No cortical cluster is vetoed (9 of 9).
+- At the strongest signal level the two "switch-on" states (beta at Cz, theta
+  at Fz) come out as candidates. The two mu-drop states are found but are too
+  fragmented to count as sustained.
+- At the two weaker levels no cortical state becomes a candidate: most task windows
+  never cross the novelty cut-off.
+
 ## BCI IV 2a calibration runs
 
 Each session opens with three runs without trials: eyes open, eyes closed and
@@ -183,11 +247,12 @@ subject was told to do.
   every planted state shows up at its own electrode and frequency after
   preprocessing; both real-dataset loaders on fake files written in the real
   formats; the calibration rule against measurements from the real 2a files;
-  both baselines on the simulated dataset.
+  both baselines and discovery with the veto on the simulated dataset.
 - Tested on real data: preprocessing of BCI IV 2a (9 subjects, 95,659 windows)
   and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
-  eyes-closed labels of both confirmed from the signal.
-- Not tested: the baselines on real data; EEGNet on anything but a CPU;
+  eyes-closed labels of both confirmed from the signal; both baselines on the
+  six `train` subjects of 2a.
+- Not tested: discovery and the veto on real data;
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.
