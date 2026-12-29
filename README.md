@@ -112,6 +112,10 @@ sphere), projected to the 2a electrodes through a lead field.
 - Cued artifacts, just as sustained and repeatable: `jaw_clench`,
   `eye_movements`. Discovery should find them; the veto should reject them.
 - Always on: 1/f background, parietal alpha, sensor noise, blinks.
+- `sim.blink_task_ratio` below 1 holds blinks back during a task and lets one
+  out just after it. The eyes then behave differently in task and in rest
+  without causing any planted state, which is the situation the eye-removal
+  option below is for.
 - Three signal-to-noise levels (-12, -6, 0 dB), two subjects each. Session 2
   has new noise, a different background level and per-electrode gain changes.
 
@@ -200,8 +204,8 @@ The veto column lists which checks fired:
 
 | Check | Fires when | Column |
 | --- | --- | --- |
-| `decodable` | Eye, muscle and movement features alone tell the state from rest, or from the other states (AUC above 0.7) | `auc_art_rest`, `auc_art_others` |
-| `cleaning` | The state stops separating from rest once everything those features explain is removed from the embedding (AUC below 0.7). Stands in for ICA cleaning | `auc_clean` |
+| `decodable` | Eye, muscle and movement features alone tell the state from rest, or from the other states (AUC above 0.7). On eye-cleaned data the eye-channel features are left out | `auc_art_rest`, `auc_art_others` |
+| `cleaning` | The state stops separating from rest once everything the artifact features explain is removed from the embedding (AUC below 0.7). Always includes the eye channels | `auc_clean` |
 | `diffuse` | It never separated from rest in the first place | (saved as `auc_emb`) |
 | `eye` | Its band-power pattern resembles the eye-movement run's (similarity above 0.7) | `eye_sim` |
 | `spectrum` | Its largest difference from rest is above 30 Hz, not within 4-30 Hz | `hf_ratio` |
@@ -210,6 +214,14 @@ The veto column lists which checks fired:
 The AUCs are cross-validated over 30 s blocks of time. (Holding out whole runs,
 as the first version did, gave nonsense for states that live inside one
 calibration run.)
+
+`auc_eye_rest` is what the eye channels alone can do. On plain data it is part
+of `decodable`. On eye-cleaned data it is only reported: with the eye activity
+already subtracted from the EEG, it says the eyes behave differently during
+the state, not that they produce it. A state on cleaned data still has to
+pass `cleaning`, which keeps using the eye channels, and `eye`, whose template
+is then whatever the cleaning left behind in the eye-movement run.
+`--eye-veto on` or `off` overrides this.
 
 The artifact features are deliberately taken from the EOG channels and from
 outside 4-30 Hz (power above 30 Hz, power below 3 Hz, kurtosis). A feature
@@ -221,6 +233,8 @@ Per-subject columns:
 | Column | Meaning |
 | --- | --- |
 | `auc_task_rest` | How well task windows can be told from rest windows at all in this embedding (uses timing, not classes). Near 0.5 means "novel against rest" has nothing to work with for this subject |
+| `auc_task_rest_eye` | The same question put to the eye channels alone: do the eyes behave differently in task and in rest? |
+| `eye_cleaned` | Whether the data went through eye removal |
 | `state_share_task`, `state_share_rest` | Share of task windows, and of rest windows, that fall in a state |
 | `rest_ratios` | The rest ratio of every cluster, sorted: shows how close the non-states came |
 | `ari_s1`, `ari_s2` | Agreement with the hidden classes, on the same windows the baselines use. Labels, scoring only |
@@ -242,6 +256,39 @@ On the simulated data (six subjects, default settings):
   ones still missed: found at 0 dB in one subject, too fragmented to count.
 - Agreement with the planted classes: 0.75 and 0.48 at 0 dB, 0.14-0.29 below
   that. The k-means baseline gets 0.72, 0.28-0.52 and 0.12-0.22.
+
+## Eye removal
+
+```bash
+python -m eegstates prep --dataset bnci2a --eog-regression --out-dir data/processed_clean
+python -m eegstates discover --dataset bnci2a --out-dir data/processed_clean --results-dir results/discovery_clean
+```
+
+`--eog-regression` subtracts eye activity from the EEG before anything else
+and writes a second copy of the dataset. It needs its own `--out-dir`; `prep`
+refuses to mix the two in one folder. Every other command reads the cleaned
+copy when given the same `--out-dir`.
+
+Per session, a least-squares fit on the eye-movement calibration run measures
+how strongly each of the eye (EOG) channels shows up in each EEG channel
+(0.5-30 Hz, where eye activity is strongest). That weighted sum of the eye
+channels is then subtracted from every run, in both copies. The eye channels
+themselves stay in the wide-band copy. Sessions without eye channels are left
+as they are, with a warning.
+
+`prep` logs, per session, how much of the 4-40 Hz variance went with the eyes
+at the worst channel and at the median one, measured on the trial runs, which
+the fit never saw. `meta.json` holds the full report under `eog_regression`:
+the coefficients, the share removed per channel (`removed_enc`), and each
+channel's largest correlation with an eye channel before and after
+(`corr_before`, `corr_after`).
+
+On eye-cleaned data the veto treats the eye channels differently: see
+`auc_eye_rest` and `--eye-veto` in the discovery section.
+
+Limits: the eye channels also pick up some frontal brain activity, so a little
+frontal EEG is subtracted too; and only what is linear in the eye channels is
+removed.
 
 ## BCI IV 2a calibration runs
 
@@ -270,13 +317,20 @@ subject was told to do.
   every planted state shows up at its own electrode and frequency after
   preprocessing; both real-dataset loaders on fake files written in the real
   formats; the calibration rule against measurements from the real 2a files;
-  both baselines and discovery with the veto on the simulated dataset.
+  both baselines and discovery with the veto on the simulated dataset; eye
+  removal on the simulated dataset, where it harms no planted state, and
+  where, with blinks held back during tasks, the plain veto wrongly rejects
+  planted states and the eye-cleaned run keeps them (5 candidates, all
+  planted cortical states; every jaw-clench state still vetoed).
 - Tested on real data: preprocessing of BCI IV 2a (9 subjects, 95,659 windows)
   and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
-  eyes-closed labels of both confirmed from the signal; both baselines on the
-  six `train` subjects of 2a.
-- Not tested: cluster-level discovery on real data (the window-level version
-  was run on 2a and failed, see above);
+  eyes-closed labels of both confirmed from the signal; both baselines and
+  cluster-level discovery on the six `train` subjects of 2a (14 states, every
+  one vetoed through the eye channels, which is what eye removal is there to
+  resolve).
+- Not tested: eye removal on real data. In the simulation eye activity is only
+  1-3 % of the 4-40 Hz variance at the worst electrode, so the simulation
+  cannot show whether a state that is caused by the eyes disappears;
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

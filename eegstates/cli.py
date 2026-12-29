@@ -7,6 +7,7 @@
     python -m eegstates baseline --dataset bnci2a --method kmeans --features riemann
     python -m eegstates baseline --dataset bnci2a --method eegnet
     python -m eegstates discover --dataset bnci2a
+    python -m eegstates prep --dataset bnci2a --eog-regression --out-dir data/processed_clean
 """
 
 from __future__ import annotations
@@ -62,6 +63,14 @@ def finalize(dataset: str, cfg: Config) -> pd.DataFrame:
 
 
 def prep(dataset: str, cfg: Config, subjects: list[int] | None = None) -> int:
+    previous = Path(cfg.out_dir) / dataset / "config.json"
+    if previous.exists():
+        was = bool(json.loads(previous.read_text()).get("eog_regression", False))
+        if was != cfg.eog_regression:
+            state = lambda on: "with eye removal" if on else "without eye removal"
+            print(f"{previous.parent} was prepared {state(was)}; this run is {state(cfg.eog_regression)}.\n"
+                  f"Keep the two apart: give this one its own folder with --out-dir.")
+            return 1
     subjects = subjects or all_subjects(dataset, cfg)
     failed = []
     for subject in subjects:
@@ -135,7 +144,7 @@ def baseline(args, cfg: Config) -> int:
 
 
 CLUSTER_COLUMNS = ["subject", "cluster", "n", "rest_ratio", "span_s", "n_episodes", "s2_share_ratio",
-                   "s2_span_s", "s2_rest_ratio", "auc_art_rest", "auc_art_others", "auc_clean", "eye_sim",
+                   "s2_span_s", "s2_rest_ratio", "auc_art_rest", "auc_art_others", "auc_eye_rest", "auc_clean", "eye_sim",
                    "hf_ratio", "cue_enrich", "peak", "veto", "sustained", "replicated", "candidate",
                    "top_tag", "purity"]
 
@@ -150,11 +159,12 @@ def discover(args, cfg: Config) -> int:
         return summary(args.dataset, cfg)
     dcfg = DiscoveryConfig(novelty=args.novelty, k=args.k, max_rest_ratio=args.max_rest_ratio,
                            novelty_percentile=args.novelty_percentile,
-                           n_components=args.components, min_run_s=args.min_run_s, seed=args.seed)
+                           n_components=args.components, min_run_s=args.min_run_s,
+                           eye_veto=args.eye_veto, seed=args.seed)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     clusters, table = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
                                     results_dir=args.results_dir, cfg=dcfg)
-    mean = table.mean(numeric_only=True).to_dict()
+    mean = table.drop(columns=["eye_cleaned"]).mean(numeric_only=True).to_dict()
     mean.update(subject="mean")
     table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
     counts = ["k", "n_states", "n_candidates"]
@@ -181,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--subjects", type=int, nargs="+", default=None)
             p.add_argument("--raw-dir", default=None,
                            help="use only the files in this folder; never download")
+            p.add_argument("--eog-regression", action="store_true",
+                           help="subtract eye activity from the EEG first; needs its own --out-dir")
         if name == "baseline":
             p.add_argument("--method", required=True, choices=["kmeans", "eegnet"])
             p.add_argument("--features", default="bandpower", choices=["bandpower", "riemann"],
@@ -207,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
                            help="window mode: windows beyond this percentile of rest distances are novel")
             p.add_argument("--components", type=int, default=20, help="PCA dimensions of the embedding")
             p.add_argument("--min-run-s", type=float, default=3.0, help="median stretch needed for 'sustained'")
+            p.add_argument("--eye-veto", default="auto", choices=["auto", "on", "off"],
+                           help="may the eye channels veto a state? auto: yes, unless the data is eye-cleaned")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/discovery")
     args = parser.parse_args(argv)
@@ -218,6 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "prep":
         if args.raw_dir:
             cfg.datasets[args.dataset].raw_dir = args.raw_dir
+        if args.eog_regression:
+            cfg.eog_regression = True
         return prep(args.dataset, cfg, args.subjects)
     if args.command == "baseline":
         return baseline(args, cfg)

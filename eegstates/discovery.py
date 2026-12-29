@@ -25,6 +25,15 @@ the second:
                    still rare during rest
   6. Artifact veto, five checks (see veto_checks).
 
+Eye-cleaned data (prep --eog-regression) changes one thing. What the eye
+channels show stops being grounds for a veto and becomes a reported number
+(auc_eye_rest): once the eye activity has been subtracted from the EEG, "the
+eye channels can tell this state from rest" only says the eyes behave
+differently during it, not that they produce it. Leftover leakage still has
+two checks to get past: "cleaning", which keeps using the eye channels, and
+"eye", whose template is then whatever the cleaning left behind in the
+eye-movement run.
+
 A state that is sustained, replicated and not vetoed is a candidate control
 state. Cue timing and the rest/task flags are used; class labels never are,
 except afterwards to score the result (top_tag, purity, ari_*).
@@ -80,6 +89,9 @@ class DiscoveryConfig:
     veto_auc: float = 0.7
     eye_similarity: float = 0.7
     cue_enrichment: float = 2.0
+    # Do the eye channels count in the "decodable" check?
+    # "auto": yes, unless the data went through eye removal. "on" / "off" force it.
+    eye_veto: str = "auto"
     seed: int = 0
 
 
@@ -98,6 +110,13 @@ class Session:
     eeg_names: list[str]
     step_s: float
     length_s: float
+    artifact_names: tuple[str, ...] = ()
+    eye_cleaned: bool = False            # eye activity was subtracted in preprocessing
+
+    @property
+    def eye_columns(self) -> np.ndarray:
+        """Which artifact features come from the eye channels."""
+        return np.array([n.startswith("eog_") for n in self.artifact_names], dtype=bool)
 
     @property
     def use(self) -> np.ndarray:
@@ -144,7 +163,7 @@ def load_session(store: WindowStore, subject: str, session: str, chunk: int = 10
         raise ValueError(f"subject {subject} session {session}: only {rest.sum()} rest windows")
     tangent, _ = tangent_space(cov, reference=cov[rest].mean(axis=0))
 
-    art = high = None
+    art, high, art_names = None, None, ()
     if meta["wide_channels"]:
         wide = sel.select(copy="wide")
         parts = [artifact_features(wide.batch(range(i, min(i + chunk, len(wide)))), wide.sfreq(),
@@ -152,8 +171,10 @@ def load_session(store: WindowStore, subject: str, session: str, chunk: int = 10
                  for i in range(0, len(wide), chunk)]
         art = np.concatenate([p[0] for p in parts])
         high = np.concatenate([p[2] for p in parts])
+        art_names = tuple(parts[0][1])
     return Session(session, w, tangent, np.concatenate(bp), art, high, meta["eeg_names"],
-                   float(meta["window"]["step_s"]), float(meta["window"]["length_s"]))
+                   float(meta["window"]["step_s"]), float(meta["window"]["length_s"]),
+                   artifact_names=art_names, eye_cleaned=bool(meta.get("eog_regression")))
 
 
 # ----------------------------------------------------------------------------
@@ -321,6 +342,13 @@ def cv_auc(x: np.ndarray, y: np.ndarray, groups: np.ndarray, seed: int, cap: int
     return float(roc_auc_score(y, p))
 
 
+def eye_counts(s: Session, cfg: DiscoveryConfig) -> bool:
+    """Whether eye-channel features take part in the veto for this session."""
+    if cfg.eye_veto not in ("auto", "on", "off"):
+        raise ValueError("eye_veto must be auto, on or off")
+    return cfg.eye_veto == "on" or (cfg.eye_veto == "auto" and not s.eye_cleaned)
+
+
 def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg: DiscoveryConfig,
                 artifact_clusters: frozenset[int] = frozenset()) -> dict:
     """The five checks for one cluster. A check that cannot be computed is NaN
@@ -331,10 +359,13 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
                   `artifact_clusters` are left out of "the other clusters": a clean
                   state is trivially told apart from a jaw clench by its lack of
                   muscle activity, and that must not count against it.
+                  On eye-cleaned data the eye-channel features are left out of this
+                  check (DiscoveryConfig.eye_veto); what they alone can do is reported
+                  as auc_eye_rest either way.
     2 cleaning    the cluster separates from rest in the embedding (auc_emb), but no
                   longer does once everything the artifact features can linearly
-                  explain is removed from it (auc_clean < veto_auc). Stands in for
-                  ICA cleaning. A cluster that never separated is marked "diffuse":
+                  explain is removed from it (auc_clean < veto_auc). Always uses every
+                  artifact feature, eye channels included. A cluster that never separated is marked "diffuse":
                   windows that are unusual without being unusual in the same way.
     3 eye         its band-power pattern against rest looks like the eye-movement
                   run's (eye_sim > eye_similarity)
@@ -346,8 +377,8 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
     member = (assign == cluster) & use
     others = (assign != cluster) & (assign != REST) & ~np.isin(assign, list(artifact_clusters)) & use
     blocks, clear = s.blocks(cfg.block_s)
-    out = dict(auc_art_rest=np.nan, auc_art_others=np.nan, auc_emb=np.nan, auc_clean=np.nan,
-               eye_sim=np.nan, hf_ratio=np.nan, cue_enrich=np.nan)
+    out = dict(auc_art_rest=np.nan, auc_art_others=np.nan, auc_eye_rest=np.nan, auc_emb=np.nan,
+               auc_clean=np.nan, eye_sim=np.nan, hf_ratio=np.nan, cue_enrich=np.nan)
 
     def auc(features, a, b):
         idx = np.flatnonzero((a | b) & clear)
@@ -355,9 +386,13 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
 
     out["auc_emb"] = auc(z, member, rest)
     if s.artifacts is not None:
-        out["auc_art_rest"] = auc(s.artifacts, member, rest)
-        out["auc_art_others"] = auc(s.artifacts, member, others)
-        art = StandardScaler().fit_transform(s.artifacts[use])
+        eye = s.eye_columns if len(s.artifact_names) else np.zeros(s.artifacts.shape[1], dtype=bool)
+        if eye.any():
+            out["auc_eye_rest"] = auc(s.artifacts[:, eye], member, rest)
+        features = s.artifacts if eye_counts(s, cfg) else s.artifacts[:, ~eye]
+        out["auc_art_rest"] = auc(features, member, rest)
+        out["auc_art_others"] = auc(features, member, others)
+        art = StandardScaler().fit_transform(s.artifacts[use])     # every feature, eye channels included
         residual = np.zeros_like(z)
         residual[use] = z[use] - Ridge(alpha=1.0).fit(art, z[use]).predict(art)
         out["auc_clean"] = auc(residual, member, rest)
@@ -470,9 +505,16 @@ def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> 
     # has nothing to work with for this subject.
     blocks, clear = s1.blocks(cfg.block_s)
     idx = np.flatnonzero((s1.task | (s1.rest & use1)) & clear)
+    eye_task_rest = np.nan
+    if s1.artifacts is not None and s1.eye_columns.any():
+        # The same question put to the eye channels alone: do the eyes behave
+        # differently in task and in rest?
+        eye_task_rest = cv_auc(s1.artifacts[idx][:, s1.eye_columns], s1.task[idx].astype(int),
+                               blocks[idx], cfg.seed)
     summary = dict(
-        subject=subject, k=model.k, n_states=len(states), n_candidates=0,
+        subject=subject, eye_cleaned=s1.eye_cleaned, k=model.k, n_states=len(states), n_candidates=0,
         auc_task_rest=cv_auc(r1.z[idx], s1.task[idx].astype(int), blocks[idx], cfg.seed),
+        auc_task_rest_eye=eye_task_rest,
         state_share_task=float((a1[s1.task] != REST).mean()),
         state_share_rest=float((a1[s1.rest & use1] != REST).mean()),
         ari_s1=adjusted_rand_score(tags[s1.task], a1[s1.task]),

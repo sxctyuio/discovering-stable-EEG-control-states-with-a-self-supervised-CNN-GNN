@@ -25,7 +25,9 @@ What is planted, and known exactly:
     eye_movements  horizontal saccades
 
   Always present: 1/f background from random dipoles, a parietal alpha rhythm,
-  sensor noise, and spontaneous blinks.
+  sensor noise, and spontaneous blinks. With sim.blink_task_ratio below 1 the
+  blinks are held back during a task and come out just after it, so the eyes
+  behave differently in task and in rest without causing any planted state.
 
 Signal-to-noise: subject i gets snr_db[(i - 1) % len(snr_db)]. It is the RMS of
 the planted change at its peak electrode over the RMS of the 4-40 Hz
@@ -115,13 +117,18 @@ def _envelope(n: int, sfreq: float, spans: list[tuple[float, float]], ramp_s: fl
     return _smooth(env, sfreq, ramp_s)
 
 
-def _blinks(rng, n: int, sfreq: float, rate_hz: float = 0.25, min_gap_s: float = 1.0) -> np.ndarray:
+def _blinks(rng, n: int, sfreq: float, rate_hz: float = 0.25, min_gap_s: float = 1.0,
+            held_back: np.ndarray | None = None, keep: float = 1.0, thin_rng=None) -> np.ndarray:
+    """Blink pulses. Where `held_back` is true, a blink survives with probability
+    `keep`; `thin_rng` makes that choice, so the blink times themselves do not
+    depend on it."""
     out = np.zeros(n)
     pulse = np.hanning(int(round(0.35 * sfreq)))
     t = rng.exponential(1.0 / rate_hz)
     while t * sfreq + pulse.size < n:
         i = int(t * sfreq)
-        out[i: i + pulse.size] += pulse
+        if held_back is None or keep >= 1.0 or not held_back[i] or thin_rng.random() < keep:
+            out[i: i + pulse.size] += pulse
         t += min_gap_s + rng.exponential(1.0 / rate_hz)
     return out
 
@@ -281,7 +288,7 @@ def _spans(rows: list[dict], label: str) -> list[tuple[float, float]]:
 
 
 def _simulate(model: SubjectModel, state: SessionState, rows: list[dict],
-              duration: float, sfreq: float, rng) -> np.ndarray:
+              duration: float, sfreq: float, rng, blink_task_ratio: float = 1.0, thin_rng=None) -> np.ndarray:
     """EEG and EOG for one run, in microvolts: (25, n_samples)."""
     n = int(round(duration * sfreq))
     n_eeg = len(EEG_NAMES)
@@ -300,7 +307,22 @@ def _simulate(model: SubjectModel, state: SessionState, rows: list[dict],
         rhythm = model.amp[name] * level * _narrowband(rng, n, sfreq, model.state_freq(name))
         eeg += np.outer(model.g_named[spec["site"]], rhythm)
 
-    blink = BLINK_UV * _blinks(rng, n, sfreq)
+    in_task = np.zeros(n, dtype=bool)
+    task_ends = []
+    for r in rows:
+        if r["trial"] >= 0 and r["kind"] in ("imagery", "artifact"):
+            end = r["onset_s"] + r["duration_s"]
+            in_task[int(round(r["onset_s"] * sfreq)): int(round(end * sfreq))] = True
+            task_ends.append(end)
+    blink_pulses = _blinks(rng, n, sfreq, held_back=in_task, keep=blink_task_ratio, thin_rng=thin_rng)
+    if blink_task_ratio < 1.0:
+        # A held-back blink comes out once the task is over.
+        pulse = np.hanning(int(round(0.35 * sfreq)))
+        for end in task_ends:
+            i = int((end + thin_rng.uniform(0.2, 1.8)) * sfreq)
+            if thin_rng.random() >= blink_task_ratio and i + pulse.size < n:
+                blink_pulses[i: i + pulse.size] = np.maximum(blink_pulses[i: i + pulse.size], pulse)
+    blink = BLINK_UV * blink_pulses
     saccade = SACCADE_UV * _saccades(rng, n, sfreq) * _envelope(n, sfreq, _spans(rows, "eye_movements"), 0.05)
     eeg += np.outer(model.w_blink, blink) + np.outer(model.w_saccade, saccade)
 
@@ -360,7 +382,8 @@ def simulate_session(model: SubjectModel, session_idx: int, cfg) -> list[Recordi
     recordings = []
     for run_idx, (rows, duration) in enumerate(plans):
         rng = np.random.default_rng([sim.seed, model.subject, session_idx, run_idx, 9004])
-        data = _simulate(model, state, rows, duration, sim.sfreq, rng)
+        thin_rng = np.random.default_rng([sim.seed, model.subject, session_idx, run_idx, 9005])
+        data = _simulate(model, state, rows, duration, sim.sfreq, rng, sim.blink_task_ratio, thin_rng)
         raw = mne.io.RawArray(data * 1e-6, info.copy(), verbose="ERROR")
         raw.set_montage(montage_1005(), verbose="ERROR")
         recordings.append(Recording(

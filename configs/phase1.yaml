@@ -2,6 +2,7 @@
 out_dir: data/processed
 download_dir: data/raw   # fetched raw files are kept here and reused
 seed: 0
+eog_regression: false    # true: subtract eye activity first; use a separate out_dir
 
 window:
   length_s: 2.0
@@ -40,4 +41,5 @@ sim:
   trials_per_class: 10   # per run; 6 classes (4 cortical states, 2 artifacts)
   sfreq: 250.0
   snr_db: [-12.0, -6.0, 0.0]
+  blink_task_ratio: 1.0  # below 1: blinks are held back during a task
   seed: 0

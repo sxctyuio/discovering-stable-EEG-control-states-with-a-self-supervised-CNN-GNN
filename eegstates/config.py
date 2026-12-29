@@ -69,6 +69,10 @@ class SimCfg:
     n_background_dipoles: int = 60
     rest_block_s: float = 60.0
     eye_block_s: float = 30.0
+    # Blink rate during a cued task relative to outside it. 1 = blinks ignore
+    # the task. Below 1, the simulated subject holds blinks back during the task
+    # and blinks just after it, as people told "try not to blink" do.
+    blink_task_ratio: float = 1.0
     seed: int = 0
 
 
@@ -90,6 +94,9 @@ class Config:
     out_dir: str = "data/processed"
     download_dir: str = "data/raw"          # where fetched raw files are kept
     seed: int = 0
+    # Subtract eye activity from the EEG before anything else (see eog.py).
+    # Give the result its own out_dir: it is a second copy of the dataset.
+    eog_regression: bool = False
     window: WindowCfg = field(default_factory=WindowCfg)
     encoder_copy: EncoderCopyCfg = field(default_factory=EncoderCopyCfg)
     wide_copy: WideCopyCfg = field(default_factory=WideCopyCfg)
