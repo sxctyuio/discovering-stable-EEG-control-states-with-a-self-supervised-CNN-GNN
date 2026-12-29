@@ -21,5 +21,6 @@
  "veto_auc": 0.7,
  "eye_similarity": 0.7,
  "cue_enrichment": 2.0,
+ "eye_veto": "auto",
  "seed": 0
 }

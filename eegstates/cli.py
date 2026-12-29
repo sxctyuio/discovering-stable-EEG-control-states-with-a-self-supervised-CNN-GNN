@@ -144,9 +144,9 @@ def baseline(args, cfg: Config) -> int:
 
 
 CLUSTER_COLUMNS = ["subject", "cluster", "n", "rest_ratio", "span_s", "n_episodes", "s2_share_ratio",
-                   "s2_span_s", "s2_rest_ratio", "auc_art_rest", "auc_art_others", "auc_eye_rest", "auc_clean", "eye_sim",
-                   "hf_ratio", "cue_enrich", "peak", "veto", "sustained", "replicated", "candidate",
-                   "top_tag", "purity"]
+                   "s2_span_s", "s2_rest_ratio", "art_level", "art_feature", "art_ref", "auc_eye_rest",
+                   "auc_clean", "eye_sim", "eye_run_sim", "hf_ratio", "cue_enrich", "peak", "veto", "misses",
+                   "candidate", "top_tag", "purity"]
 
 
 def discover(args, cfg: Config) -> int:

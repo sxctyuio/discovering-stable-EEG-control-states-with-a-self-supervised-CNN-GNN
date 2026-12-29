@@ -94,6 +94,86 @@ def test_rest_ratio():
     assert np.allclose(discovery.rest_ratios(s, raw, 3), [2.0, 2 / 3, 0.0])
 
 
+def test_artifact_level_is_one_sided():
+    rng = np.random.default_rng(0)
+    f = rng.standard_normal((600, 3))
+    member = np.arange(600) < 200
+    names = ["muscle_all", "slow_power_max", "eog_mean_EOG1-EOG3"]
+    level, name = discovery.artifact_level(f, names, member, ~member)
+    assert 0.4 < level < 0.6                                   # nothing differs
+
+    more = f.copy()
+    more[member, 0] += 3.0                                     # the state has more muscle activity
+    assert discovery.artifact_level(more, names, member, ~member) == (pytest.approx(0.98, abs=0.02), "muscle_all")
+    less = f.copy()
+    less[~member, 0] += 3.0                                    # the state has *less*: not an artifact
+    assert discovery.artifact_level(less, names, member, ~member)[0] < 0.6
+    gaze = f.copy()
+    gaze[member, 2] -= 4.0                                     # looking the other way counts, whichever way
+    assert discovery.artifact_level(gaze, names, member, ~member) == (pytest.approx(0.98, abs=0.02), names[2])
+    assert np.isnan(discovery.artifact_level(f, names, np.arange(600) < 10, ~member)[0])
+
+
+def test_a_state_is_compared_within_its_own_condition():
+    n = 400
+    s = _session(["00"] * n, np.arange(n) * 0.5, [False] * n)
+    s.windows["trial"] = np.where(np.arange(n) < 200, 0, -1)
+    s.windows["kind"] = np.where(np.arange(n) < 200, "imagery", "break")
+    s.windows["task_free"] = np.arange(n) >= 200
+    cfg = discovery.DiscoveryConfig()
+
+    task_state = np.arange(n) < 60                             # lives in the task, with a few strays
+    task_state[[210, 211]] = True
+    inside, reference, name = discovery.comparison_windows(s, task_state, cfg)
+    assert name == "task" and inside.sum() == 60 and reference.sum() == 140 and not reference[200:].any()
+
+    break_state = (np.arange(n) >= 300)
+    inside, reference, name = discovery.comparison_windows(s, break_state, cfg)
+    assert name == "off-task" and inside.sum() == 100 and reference.sum() == 100 and not reference[:200].any()
+
+    whole_task = np.arange(n) < 190                            # nearly every task window: nothing left to compare with
+    inside, reference, name = discovery.comparison_windows(s, whole_task, cfg)
+    assert name == "rest" and inside.sum() == 190 and reference.sum() == 200
+
+
+def test_eye_check_on_cleaned_data_follows_the_subtracted_eye_activity():
+    rng = np.random.default_rng(0)
+    n, n_ch = 400, 3
+    width = 4 * n_ch                                           # four bands
+    s = _session(["00"] * n, np.arange(n) * 0.5, [False] * n)
+    s.eeg_names = ["Fz", "Cz", "Pz"]
+    member = np.arange(n) < 100
+    s.windows["task_free"] = ~member
+    assign = np.where(member, 0, discovery.REST)
+    z = rng.standard_normal((n, 3)) + 3.0 * member[:, None]
+    eye_shape = np.zeros(width)
+    eye_shape[0] = 1.0                                         # theta at Fz
+    brain_shape = np.zeros(width)
+    brain_shape[2 * n_ch + 1] = 1.0                            # beta at Cz
+
+    def eye_sim(pattern, leak_member, leak_rest):
+        s.bandpower = 0.01 * rng.standard_normal((n, width)) + np.outer(member, pattern)
+        s.leak_power = np.full((n, width), -12.0)
+        s.leak_power[member] += eye_shape * leak_member
+        s.leak_power[~member] += eye_shape * leak_rest
+        return discovery.veto_checks(s, assign, z, 0, discovery.DiscoveryConfig())
+
+    # the state looks like eye activity and had much more of it than rest: leftover leakage
+    out = eye_sim(0.8 * eye_shape, 13.0, 0.0)
+    assert out["eye_sim"] > 0.9 and "eye" in out["veto"]
+    # same eye activity, but the state is a beta change at Cz
+    out = eye_sim(0.8 * brain_shape, 13.0, 0.0)
+    assert out["eye_sim"] < 0.2 and "eye" not in out["veto"] and out["peak"] == "beta@Cz"
+    # the state looks like eye activity, but it and rest had the same amount
+    assert eye_sim(0.8 * eye_shape, 13.0, 13.0)["eye_sim"] < 0.2
+    # ... or far too little to make a change of that size
+    assert eye_sim(0.8 * eye_shape, 9.0, 0.0)["eye_sim"] < 0.5
+    # rest had more eye activity and the state has *more* theta at Fz: not explained by it
+    assert eye_sim(0.8 * eye_shape, 0.0, 13.0)["eye_sim"] < 0.01
+    # rest had more eye activity and the state has less theta at Fz: explained
+    assert eye_sim(-0.8 * eye_shape, 0.0, 13.0)["eye_sim"] > 0.9
+
+
 @pytest.fixture
 def sim_data(cfg):
     cfg.sim.n_runs = 2
@@ -113,8 +193,10 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
     assert len(jaw) == 1 and jaw.purity.iloc[0] > 0.7
     # the jaw clench is everything a control state should be, except that it is muscle
     assert jaw.sustained.iloc[0] and jaw.replicated.iloc[0] and not jaw.candidate.iloc[0]
-    assert "decodable" in jaw.veto.iloc[0] and "spectrum" in jaw.veto.iloc[0]
+    assert "artifact" in jaw.veto.iloc[0] and "spectrum" in jaw.veto.iloc[0]
     assert jaw.peak.iloc[0].startswith("gamma@")
+    assert jaw.art_feature.iloc[0].startswith("muscle_") and jaw.art_ref.iloc[0] == "task"
+    assert jaw.misses.iloc[0] == "" and summary["eye_run_peak"].startswith("theta@")
 
     candidates = clusters[clusters.candidate]
     assert len(candidates) >= 1
@@ -148,4 +230,5 @@ def test_discovery_without_a_wide_copy_skips_the_artifact_checks(sim_data):
     assert prep("sim", cfg, subjects=[1]) == 0
     clusters, _ = discovery.discover_subject(WindowStore(cfg.out_dir, "sim"), "001", discovery.DiscoveryConfig())
     assert clusters.auc_art_rest.isna().all() and clusters.hf_ratio.isna().all()
+    assert clusters.art_level.isna().all() and (clusters.veto.fillna("") != "artifact").all()
     assert clusters.eye_sim.notna().any() and clusters.cue_enrich.notna().all()

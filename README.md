@@ -200,28 +200,59 @@ A state is a **candidate** control state when it is all of:
 | Replicated | At least 10 separate stretches, in at least half the runs; in session 2 its share is within 0.5x-2x, it is still sustained and still rare in rest | `n_episodes`, `s2_share_ratio`, `s2_span_s`, `s2_rest_ratio` |
 | Not vetoed | None of the checks below fires | `veto` |
 
+`misses` names the sustained and replicated tests a state fails, by column.
+
 The veto column lists which checks fired:
 
 | Check | Fires when | Column |
 | --- | --- | --- |
-| `decodable` | Eye, muscle and movement features alone tell the state from rest, or from the other states (AUC above 0.7). On eye-cleaned data the eye-channel features are left out | `auc_art_rest`, `auc_art_others` |
+| `artifact` | Its windows show more eye, muscle or movement activity than the other windows of the same condition (level above 0.7) | `art_level`, `art_feature`, `art_ref` |
 | `cleaning` | The state stops separating from rest once everything the artifact features explain is removed from the embedding (AUC below 0.7). Always includes the eye channels | `auc_clean` |
 | `diffuse` | It never separated from rest in the first place | (saved as `auc_emb`) |
-| `eye` | Its band-power pattern resembles the eye-movement run's (similarity above 0.7) | `eye_sim` |
+| `eye` | Its band-power pattern against rest is what eye activity would produce (above 0.7) | `eye_sim` |
 | `spectrum` | Its largest difference from rest is above 30 Hz, not within 4-30 Hz | `hf_ratio` |
 | `cue` | It lives in the windows right after cues (more than twice the base rate) | `cue_enrich` |
+
+**The artifact check.** `art_level` is, for the worst artifact feature
+(`art_feature`), the chance that a window of the state has a higher value than
+a comparison window: 0.5 means no difference, 1 means always higher. Two
+choices in it matter:
+
+- *Compared with what* (`art_ref`). A state that occurs during tasks is
+  compared with the other task windows, any other state with the other
+  off-task windows. People blink, swallow and shift in the breaks, so "can
+  artifact features tell this state from rest" mostly measures that habit: on
+  BCI IV 2a the eye channels alone tell task from rest at 0.85, and the
+  earlier version of this check, which compared with rest, vetoed every
+  state. A state that fills more than 80 % of its condition is compared with
+  rest, because too little else is left.
+- *One-sided.* Only more artifact activity counts. A state with less of it
+  than its comparison windows is not made of artifacts.
+
+`auc_art_rest` (saved, not printed) is the earlier number: how well a
+classifier on the same features tells the state from rest.
+
+**The eye check** depends on the data. On plain data `eye_sim` is the
+similarity of the state's pattern to the eye-movement run's. On eye-cleaned
+data the eye-movement run is no use as a template (what is left in it after
+cleaning is mostly not eye activity; `eye_run_peak` shows where it peaks), so
+the state is compared with the eye activity that was subtracted, which can be
+rebuilt exactly from the coefficients and the eye channels. `eye_sim` is then
+the share of the state's pattern that the difference in subtracted eye
+activity between the state and rest could account for, had some been left
+behind. It is near 0 when the state and rest had the same eye activity, when
+the difference is too small to matter, or when it points the other way.
+`eye_run_sim` keeps the plain-data number for comparison.
+
+`auc_eye_rest` is how well the eye channels alone tell the state from rest. It
+is reported, never a veto. On eye-cleaned data the eye-channel features are
+also left out of the artifact check (`--eye-veto on` puts them back): with the
+eye activity already subtracted from the EEG, more of it during a state says
+how the eyes behave, not what the state is made of.
 
 The AUCs are cross-validated over 30 s blocks of time. (Holding out whole runs,
 as the first version did, gave nonsense for states that live inside one
 calibration run.)
-
-`auc_eye_rest` is what the eye channels alone can do. On plain data it is part
-of `decodable`. On eye-cleaned data it is only reported: with the eye activity
-already subtracted from the EEG, it says the eyes behave differently during
-the state, not that they produce it. A state on cleaned data still has to
-pass `cleaning`, which keeps using the eye channels, and `eye`, whose template
-is then whatever the cleaning left behind in the eye-movement run.
-`--eye-veto on` or `off` overrides this.
 
 The artifact features are deliberately taken from the EOG channels and from
 outside 4-30 Hz (power above 30 Hz, power below 3 Hz, kurtosis). A feature
@@ -235,6 +266,7 @@ Per-subject columns:
 | `auc_task_rest` | How well task windows can be told from rest windows at all in this embedding (uses timing, not classes). Near 0.5 means "novel against rest" has nothing to work with for this subject |
 | `auc_task_rest_eye` | The same question put to the eye channels alone: do the eyes behave differently in task and in rest? |
 | `eye_cleaned` | Whether the data went through eye removal |
+| `eye_run_peak` | Band and electrode where the eye-movement run differs most from rest. Frontal and slow means eye activity; on eye-cleaned data anything else means the cleaning left none there |
 | `state_share_task`, `state_share_rest` | Share of task windows, and of rest windows, that fall in a state |
 | `rest_ratios` | The rest ratio of every cluster, sorted: shows how close the non-states came |
 | `ari_s1`, `ari_s2` | Agreement with the hidden classes, on the same windows the baselines use. Labels, scoring only |
@@ -283,8 +315,8 @@ the coefficients, the share removed per channel (`removed_enc`), and each
 channel's largest correlation with an eye channel before and after
 (`corr_before`, `corr_after`).
 
-On eye-cleaned data the veto treats the eye channels differently: see
-`auc_eye_rest` and `--eye-veto` in the discovery section.
+On eye-cleaned data the veto treats the eye channels differently: see the
+artifact and eye checks in the discovery section.
 
 Limits: the eye channels also pick up some frontal brain activity, so a little
 frontal EEG is subtracted too; and only what is linear in the eye channels is
@@ -319,18 +351,20 @@ subject was told to do.
   formats; the calibration rule against measurements from the real 2a files;
   both baselines and discovery with the veto on the simulated dataset; eye
   removal on the simulated dataset, where it harms no planted state, and
-  where, with blinks held back during tasks, the plain veto wrongly rejects
-  planted states and the eye-cleaned run keeps them (5 candidates, all
-  planted cortical states; every jaw-clench state still vetoed).
+  with and without blinks held back during tasks: 5 candidates in each of the
+  four combinations, all planted cortical states, and every jaw-clench state
+  vetoed. (Comparing with rest instead, blinks held back cost 4 of the 5.)
 - Tested on real data: preprocessing of BCI IV 2a (9 subjects, 95,659 windows)
   and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
   eyes-closed labels of both confirmed from the signal; both baselines and
-  cluster-level discovery on the six `train` subjects of 2a (14 states, every
-  one vetoed through the eye channels, which is what eye removal is there to
-  resolve).
-- Not tested: eye removal on real data. In the simulation eye activity is only
-  1-3 % of the 4-40 Hz variance at the worst electrode, so the simulation
-  cannot show whether a state that is caused by the eyes disappears;
+  cluster-level discovery and eye removal on the six `train` subjects of 2a,
+  with the veto that compared states with rest (it vetoed every state; the
+  class agreement of the baseline and the task-versus-rest separation both
+  survived eye removal).
+- Not tested: the within-condition artifact check and the eye check for
+  cleaned data on real data. The simulation has no state that eye activity
+  causes (it is only 1-3 % of the 4-40 Hz variance at the worst electrode
+  there), so that eye check is tested on constructed numbers only;
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

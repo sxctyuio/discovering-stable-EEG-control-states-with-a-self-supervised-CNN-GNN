@@ -87,6 +87,12 @@ def test_pipeline_with_eye_removal(cfg, tmp_path):
     s_plain = discovery.load_session(WindowStore(cfg.out_dir, "sim"), "001", "1")
     s_clean = discovery.load_session(WindowStore(clean_cfg.out_dir, "sim"), "001", "1")
     assert s_clean.eye_cleaned and not s_plain.eye_cleaned
+    # what was subtracted can be rebuilt per window, and is largest in the eye-movement run
+    assert s_plain.leak_power is None and s_clean.leak_power.shape == s_clean.bandpower.shape
+    eye_run = (s_clean.windows["label"] == "eye_movements").to_numpy() & (s_clean.windows["trial"] < 0).to_numpy()
+    theta = slice(0, len(EEG_NAMES))           # saccades leak sideways, so look for the worst channel
+    gain = s_clean.leak_power[eye_run, theta].mean(axis=0) - s_clean.leak_power[s_clean.rest, theta].mean(axis=0)
+    assert gain.max() > 1.0
     assert s_clean.eye_columns.sum() == 10 and not s_clean.eye_columns[-6:].any()
     # the eye channels may veto a state on plain data, and only report on cleaned data
     assert discovery.eye_counts(s_plain, dcfg) and not discovery.eye_counts(s_clean, dcfg)

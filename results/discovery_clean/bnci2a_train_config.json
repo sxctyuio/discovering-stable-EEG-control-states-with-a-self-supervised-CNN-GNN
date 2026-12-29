@@ -1,0 +1,26 @@
+{
+ "novelty": "cluster",
+ "n_components": 20,
+ "k": null,
+ "k_all": 12,
+ "max_rest_ratio": 0.5,
+ "min_cluster_size": 30,
+ "novelty_percentile": 95.0,
+ "k_range": [
+  2,
+  8
+ ],
+ "block_s": 30.0,
+ "min_run_s": 3.0,
+ "min_episodes": 10,
+ "min_run_coverage": 0.5,
+ "occupancy_ratio": [
+  0.5,
+  2.0
+ ],
+ "veto_auc": 0.7,
+ "eye_similarity": 0.7,
+ "cue_enrichment": 2.0,
+ "eye_veto": "auto",
+ "seed": 0
+}
