@@ -168,57 +168,80 @@ Per subject, fitted on the first session and applied frozen to the second:
 1. Embed every window: covariance, tangent space (recentred on that session's
    own rest), standardize, PCA to 20 dimensions. This stands in for the encoder.
 2. Leave out windows touching the first second after a cue.
-3. Rest model: a Gaussian on the rest embeddings. A window is novel when its
-   distance from rest exceeds the 95th percentile of held-back rest windows.
-4. Cluster the novel windows with k-means; the number of clusters is picked by
-   silhouette score unless `--k` is given.
-5. Score each cluster and run the veto.
+3. Rest model: a Gaussian on the rest embeddings, refitted on each session's own
+   rest, as a new day's calibration would be.
+4. Cluster every usable window (12 clusters, in coordinates whitened by the rest
+   model), then keep as **states** the clusters that rarely occur during rest.
+5. Score each state and run the veto.
+
+`rest_ratio` is a cluster's share of rest windows over the overall share: 1
+means it turns up in rest as often as anything does, 0 means never. A state
+needs 0.5 or less.
 
 Unlike the k-means baseline, discovery is not told how many states there are
-or which windows are task, so expect its agreement scores to start lower.
+or which windows are task.
 
-A cluster is a **candidate** control state when it is all of:
+**Why novelty is judged per cluster.** The first version (`--novelty window`)
+kept only windows far from rest and clustered those. On BCI IV 2a it recovered
+nothing: only 9 % of imagery windows crossed the cut-off against 5 % by chance,
+and agreement with the classes was 0.01 where the k-means baseline reaches
+0.17. Imagery shifts the signal by less than rest varies, so no single window
+stands out, but a cluster that almost never appears during rest does.
+
+A state is a **candidate** control state when it is all of:
 
 | Property | Test | Columns |
 | --- | --- | --- |
 | Sustained | Median unbroken stretch of at least 3 s (three windows in a row) | `span_s` |
-| Replicated | At least 10 separate stretches, in at least half the runs; in session 2 its share is within 0.5x-2x and it is still sustained | `n_episodes`, `s2_share_ratio`, `s2_span_s` |
-| Not vetoed | None of the five checks below fires | `veto` |
+| Replicated | At least 10 separate stretches, in at least half the runs; in session 2 its share is within 0.5x-2x, it is still sustained and still rare in rest | `n_episodes`, `s2_share_ratio`, `s2_span_s`, `s2_rest_ratio` |
+| Not vetoed | None of the checks below fires | `veto` |
 
 The veto column lists which checks fired:
 
 | Check | Fires when | Column |
 | --- | --- | --- |
-| `decodable` | Eye, muscle and movement features alone tell the cluster from rest, or from the other clusters (AUC above 0.7) | `auc_art_rest`, `auc_art_others` |
-| `cleaning` | The cluster stops separating from rest once everything those features explain is removed from the embedding (AUC below 0.7). Stands in for ICA cleaning | `auc_clean` |
-| `diffuse` | It never separated from rest in the first place: unusual windows with nothing in common | (saved as `auc_emb`) |
+| `decodable` | Eye, muscle and movement features alone tell the state from rest, or from the other states (AUC above 0.7) | `auc_art_rest`, `auc_art_others` |
+| `cleaning` | The state stops separating from rest once everything those features explain is removed from the embedding (AUC below 0.7). Stands in for ICA cleaning | `auc_clean` |
+| `diffuse` | It never separated from rest in the first place | (saved as `auc_emb`) |
 | `eye` | Its band-power pattern resembles the eye-movement run's (similarity above 0.7) | `eye_sim` |
 | `spectrum` | Its largest difference from rest is above 30 Hz, not within 4-30 Hz | `hf_ratio` |
 | `cue` | It lives in the windows right after cues (more than twice the base rate) | `cue_enrich` |
 
-`peak` is the band and electrode where the cluster differs most from rest.
-`top_tag` and `purity` say what the cluster turned out to contain, and
-`ari_s1` / `ari_s2` are the agreement with the hidden labels on the same
-windows the baselines use. Those use labels and are for scoring only.
+The AUCs are cross-validated over 30 s blocks of time. (Holding out whole runs,
+as the first version did, gave nonsense for states that live inside one
+calibration run.)
 
 The artifact features are deliberately taken from the EOG channels and from
 outside 4-30 Hz (power above 30 Hz, power below 3 Hz, kurtosis). A feature
 that touches the 4-30 Hz band "decodes" a genuine rhythm change and gets it
 vetoed.
 
-Thresholds are starting values: tune them on the `train` subjects with
-`--novelty-percentile`, `--k`, `--components` and `--min-run-s`, then freeze
-them before running `--role test`.
+Per-subject columns:
+
+| Column | Meaning |
+| --- | --- |
+| `auc_task_rest` | How well task windows can be told from rest windows at all in this embedding (uses timing, not classes). Near 0.5 means "novel against rest" has nothing to work with for this subject |
+| `state_share_task`, `state_share_rest` | Share of task windows, and of rest windows, that fall in a state |
+| `rest_ratios` | The rest ratio of every cluster, sorted: shows how close the non-states came |
+| `ari_s1`, `ari_s2` | Agreement with the hidden classes, on the same windows the baselines use. Labels, scoring only |
+| `artifact_vetoed`, `task_kept` | Of the states that turned out to be artifacts, how many were vetoed; of those that turned out to be task, how many were not |
+
+`peak` is the band and electrode where a state differs most from rest;
+`top_tag` and `purity` say what it turned out to contain (labels, scoring only).
+
+Thresholds are starting values: tune them on the `train` subjects with `--k`,
+`--max-rest-ratio`, `--components` and `--min-run-s`, then freeze them before
+running `--role test`.
 
 On the simulated data (six subjects, default settings):
 
-- Every jaw-clench cluster (6 of 6) is sustained and replicated, and is vetoed.
-  Every eye-movement cluster is vetoed. No cortical cluster is vetoed (9 of 9).
-- At the strongest signal level the two "switch-on" states (beta at Cz, theta
-  at Fz) come out as candidates. The two mu-drop states are found but are too
-  fragmented to count as sustained.
-- At the two weaker levels no cortical state becomes a candidate: most task windows
-  never cross the novelty cut-off.
+- Every jaw-clench state is vetoed, and every one of them was sustained and
+  replicated. No cortical state is vetoed (8 of 8).
+- Candidates: two per subject at the strongest signal level (0 dB), one in one
+  of the two subjects at -6 dB, none at -12 dB. The mu-drop states are the
+  ones still missed: found at 0 dB in one subject, too fragmented to count.
+- Agreement with the planted classes: 0.75 and 0.48 at 0 dB, 0.14-0.29 below
+  that. The k-means baseline gets 0.72, 0.28-0.52 and 0.12-0.22.
 
 ## BCI IV 2a calibration runs
 
@@ -252,7 +275,8 @@ subject was told to do.
   and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
   eyes-closed labels of both confirmed from the signal; both baselines on the
   six `train` subjects of 2a.
-- Not tested: discovery and the veto on real data;
+- Not tested: cluster-level discovery on real data (the window-level version
+  was run on 2a and failed, see above);
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

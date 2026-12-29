@@ -134,9 +134,10 @@ def baseline(args, cfg: Config) -> int:
     return 0
 
 
-CLUSTER_COLUMNS = ["subject", "cluster", "n", "span_s", "n_episodes", "s2_share_ratio", "s2_span_s",
-                   "auc_art_rest", "auc_art_others", "auc_clean", "eye_sim", "hf_ratio", "cue_enrich",
-                   "peak", "veto", "sustained", "replicated", "candidate", "top_tag", "purity"]
+CLUSTER_COLUMNS = ["subject", "cluster", "n", "rest_ratio", "span_s", "n_episodes", "s2_share_ratio",
+                   "s2_span_s", "s2_rest_ratio", "auc_art_rest", "auc_art_others", "auc_clean", "eye_sim",
+                   "hf_ratio", "cue_enrich", "peak", "veto", "sustained", "replicated", "candidate",
+                   "top_tag", "purity"]
 
 
 def discover(args, cfg: Config) -> int:
@@ -147,7 +148,8 @@ def discover(args, cfg: Config) -> int:
         return 1
     if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
         return summary(args.dataset, cfg)
-    dcfg = DiscoveryConfig(k=args.k, novelty_percentile=args.novelty_percentile,
+    dcfg = DiscoveryConfig(novelty=args.novelty, k=args.k, max_rest_ratio=args.max_rest_ratio,
+                           novelty_percentile=args.novelty_percentile,
                            n_components=args.components, min_run_s=args.min_run_s, seed=args.seed)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     clusters, table = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
@@ -155,11 +157,12 @@ def discover(args, cfg: Config) -> int:
     mean = table.mean(numeric_only=True).to_dict()
     mean.update(subject="mean")
     table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
-    table[["k", "n_candidates"]] = table[["k", "n_candidates"]].round().astype("Int64")
+    counts = ["k", "n_states", "n_candidates"]
+    table[counts] = table[counts].round().astype("Int64")
     with pd.option_context("display.width", 250, "display.max_columns", 40,
                            "display.float_format", "{:.2f}".format):
         if len(clusters):
-            print("\nclusters (fitted on the first session; s2_* are the second session)")
+            print("\nstates (fitted on the first session; s2_* are the second session)")
             print(clusters[[c for c in CLUSTER_COLUMNS if c in clusters.columns]].to_string(index=False))
         print("\nper subject")
         print(table.fillna("").to_string(index=False))
@@ -193,9 +196,15 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--role", default="train", choices=["train", "test", "all"],
                            help="which subjects to run; held-out ones only with 'test' or 'all'")
             p.add_argument("--subjects", type=int, nargs="+", default=None)
-            p.add_argument("--k", type=int, default=None, help="number of clusters; default: by silhouette")
+            p.add_argument("--novelty", default="cluster", choices=["cluster", "window"],
+                           help="cluster: keep clusters that are rare during rest (default). "
+                                "window: keep windows far from rest, then cluster them")
+            p.add_argument("--k", type=int, default=None,
+                           help="number of clusters; default 12 in cluster mode, by silhouette in window mode")
+            p.add_argument("--max-rest-ratio", type=float, default=0.5,
+                           help="cluster mode: a state occurs in rest at most this often, relative to average")
             p.add_argument("--novelty-percentile", type=float, default=95.0,
-                           help="rest windows beyond this percentile of distance count as novel")
+                           help="window mode: windows beyond this percentile of rest distances are novel")
             p.add_argument("--components", type=int, default=20, help="PCA dimensions of the embedding")
             p.add_argument("--min-run-s", type=float, default=3.0, help="median stretch needed for 'sustained'")
             p.add_argument("--seed", type=int, default=0)

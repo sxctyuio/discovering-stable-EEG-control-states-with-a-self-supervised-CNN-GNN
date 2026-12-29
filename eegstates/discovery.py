@@ -6,18 +6,26 @@ the second:
   1. Embed every window: covariance -> tangent space (recentred on that
      session's own rest) -> standardize -> PCA.
   2. Leave out windows touching the first second after a cue.
-  3. Rest model: a Gaussian (Ledoit-Wolf covariance) on rest embeddings. A
-     window is novel when its Mahalanobis distance exceeds a percentile of
-     held-back rest windows.
-  4. Cluster the novel windows with k-means (k by silhouette unless given).
-  5. Score each cluster:
-       novel       by construction; reported as distance relative to the cut-off
+  3. Rest model: a Gaussian (Ledoit-Wolf covariance) on the rest embeddings,
+     refitted on each session's own rest, as a new day's calibration would be.
+  4. Find states that are novel against rest. Two ways (DiscoveryConfig.novelty):
+       "cluster"  Cluster every usable window, in coordinates whitened by the
+                  rest model, then keep the clusters that rarely occur during
+                  rest (rest_ratio: the cluster's share of rest windows over
+                  the overall share). A small but consistent shift away from
+                  rest is invisible one window at a time and plain at the
+                  level of a cluster.
+       "window"   Keep the windows whose distance from rest exceeds a
+                  percentile of held-back rest windows, and cluster those.
+                  Only finds states that are obvious in every single window.
+  5. Score each state:
        sustained   it comes in unbroken stretches (median stretch >= min_run_s)
        replicated  many separate stretches, spread over the recording's runs,
-                   and in session 2 it is still there and still sustained
+                   and in session 2 it is still there, still sustained and
+                   still rare during rest
   6. Artifact veto, five checks (see veto_checks).
 
-A cluster that is sustained, replicated and not vetoed is a candidate control
+A state that is sustained, replicated and not vetoed is a candidate control
 state. Cue timing and the rest/task flags are used; class labels never are,
 except afterwards to score the result (top_tag, purity, ari_*).
 
@@ -56,10 +64,15 @@ REST = -1
 
 @dataclass
 class DiscoveryConfig:
+    novelty: str = "cluster"             # "cluster" or "window"; see the module docstring
     n_components: int = 20
-    novelty_percentile: float = 95.0
-    k: int | None = None                 # None: pick by silhouette within k_range
-    k_range: tuple[int, int] = (2, 8)
+    k: int | None = None                 # None: k_all in cluster mode, silhouette in window mode
+    k_all: int = 12                      # cluster mode: clusters over all windows, rest included
+    max_rest_ratio: float = 0.5          # cluster mode: a state occurs in rest at most this often, relatively
+    min_cluster_size: int = 30
+    novelty_percentile: float = 95.0     # window mode
+    k_range: tuple[int, int] = (2, 8)    # window mode
+    block_s: float = 30.0                # cross-validation holds out blocks of this length
     min_run_s: float = 3.0               # a 2 s window alone is not "sustained"
     min_episodes: int = 10
     min_run_coverage: float = 0.5
@@ -99,6 +112,20 @@ class Session:
     def task(self) -> np.ndarray:
         w = self.windows
         return ((w["trial"] >= 0) & w["pure"] & ~w["post_cue"] & w["kind"].isin(TASK_KINDS)).to_numpy()
+
+    def blocks(self, block_s: float) -> tuple[np.ndarray, np.ndarray]:
+        """(block id per window, windows safe to use) for cross-validation.
+
+        A block is a stretch of one run. Whole runs cannot be the unit: a state
+        from a calibration run sits inside a single run, and a classifier tested
+        on that run would have seen no example of it. The first windows of each
+        block are set aside so no window overlaps one in the block before.
+        """
+        w = self.windows
+        start = w["start_s"].to_numpy()
+        ids = (w["run"].astype(str) + "_" + (start // block_s).astype(int).astype(str)).to_numpy()
+        clear = (start % block_s) >= self.length_s - self.step_s - 1e-9
+        return ids, clear
 
 
 def load_session(store: WindowStore, subject: str, session: str, chunk: int = 1000) -> Session:
@@ -145,6 +172,34 @@ def fit_rest(z: np.ndarray, s: Session, percentile: float) -> tuple[LedoitWolf, 
     return rest, float(np.percentile(rest.mahalanobis(z[rest_idx[held]]), percentile))
 
 
+def whiten(z: np.ndarray, rest: LedoitWolf) -> np.ndarray:
+    """Coordinates in which rest is a unit sphere at the origin (so squared length
+    is the squared Mahalanobis distance from rest)."""
+    return (z - rest.location_) @ np.linalg.cholesky(rest.precision_)
+
+
+def rest_ratios(s: Session, raw: np.ndarray, k: int) -> np.ndarray:
+    """Per cluster: its share of rest windows over the overall share. 1 means it
+    occurs in rest as often as anything does; near 0 means it almost never does."""
+    use, rest = s.use, s.rest & s.use
+    base = rest.sum() / use.sum()
+    out = np.full(k, np.nan)
+    for c in range(k):
+        member = (raw == c) & use
+        if member.any():
+            out[c] = (member & rest).sum() / member.sum() / base
+    return out
+
+
+@dataclass
+class Applied:
+    assign: np.ndarray        # state per window, REST where there is none
+    raw: np.ndarray           # cluster per window before deciding which clusters are states
+    z: np.ndarray             # embedding
+    d2: np.ndarray            # squared Mahalanobis distance from rest
+    cutoff: float
+
+
 @dataclass
 class Model:
     embed: object
@@ -152,35 +207,48 @@ class Model:
     cutoff: float
     kmeans: KMeans | None
     percentile: float
+    mode: str
+    states: frozenset[int]    # the clusters that count as states
 
     @property
     def k(self) -> int:
         return 0 if self.kmeans is None else self.kmeans.n_clusters
 
-    def apply(self, s: Session, refit_rest: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """(cluster per window with REST for not-novel, embedding, squared distance
-        from rest, cut-off).
-
-        refit_rest: fit the rest model on this session's own rest windows, as a
-        new day's calibration would. The embedding and the clusters stay frozen.
-        """
+    def apply(self, s: Session, refit_rest: bool = False) -> Applied:
+        """refit_rest: fit the rest model on this session's own rest windows, as a
+        new day's calibration would. The embedding and the clusters stay frozen."""
         z = self.embed.transform(s.tangent)
         rest, cutoff = fit_rest(z, s, self.percentile) if refit_rest else (self.rest, self.cutoff)
         d2 = rest.mahalanobis(z)
-        assign = np.full(len(z), REST)
-        if self.kmeans is not None:
+        raw = np.full(len(z), REST)
+        if self.kmeans is not None and self.mode == "cluster":
+            raw = self.kmeans.predict(whiten(z, rest))
+        elif self.kmeans is not None:
             novel = d2 > cutoff
-            assign[novel] = self.kmeans.predict(z[novel])
-        return assign, z, d2, cutoff
+            raw[novel] = self.kmeans.predict(z[novel])
+        assign = np.where(np.isin(raw, list(self.states)), raw, REST)
+        return Applied(assign, raw, z, d2, cutoff)
 
 
 def fit_model(s: Session, cfg: DiscoveryConfig) -> Model:
+    if cfg.novelty not in ("cluster", "window"):
+        raise ValueError("novelty must be 'cluster' or 'window'")
     use = s.use
     n_comp = min(cfg.n_components, s.tangent.shape[1], int(use.sum()) - 1)
     embed = make_pipeline(StandardScaler(), PCA(n_comp, random_state=cfg.seed)).fit(s.tangent[use])
     z = embed.transform(s.tangent)
-
     rest, cutoff = fit_rest(z, s, cfg.novelty_percentile)
+
+    if cfg.novelty == "cluster":
+        k = cfg.k or cfg.k_all
+        u = whiten(z, rest)
+        kmeans = KMeans(k, n_init=10, random_state=cfg.seed).fit(u[use])
+        raw = kmeans.predict(u)
+        ratio = rest_ratios(s, raw, k)
+        size = np.array([((raw == c) & use).sum() for c in range(k)])
+        states = frozenset(int(c) for c in range(k)
+                           if size[c] >= cfg.min_cluster_size and ratio[c] <= cfg.max_rest_ratio)
+        return Model(embed, rest, cutoff, kmeans, cfg.novelty_percentile, "cluster", states)
 
     novel = (rest.mahalanobis(z) > cutoff) & use
     kmeans = None
@@ -196,7 +264,8 @@ def fit_model(s: Session, cfg: DiscoveryConfig) -> Model:
                 scores[cand] = silhouette_score(sample, labels)
             k = max(scores, key=scores.get)
         kmeans = KMeans(k, n_init=10, random_state=cfg.seed).fit(zn)
-    return Model(embed, rest, cutoff, kmeans, cfg.novelty_percentile)
+    states = frozenset(range(0 if kmeans is None else kmeans.n_clusters))
+    return Model(embed, rest, cutoff, kmeans, cfg.novelty_percentile, "window", states)
 
 
 def episodes(s: Session, assign: np.ndarray) -> pd.DataFrame:
@@ -232,8 +301,8 @@ def episodes(s: Session, assign: np.ndarray) -> pd.DataFrame:
 # ----------------------------------------------------------------------------
 
 def cv_auc(x: np.ndarray, y: np.ndarray, groups: np.ndarray, seed: int, cap: int = 2000) -> float:
-    """Cross-validated AUC of a linear classifier, with whole recording runs held
-    out together (windows of one run overlap). NaN when a class is too small."""
+    """Cross-validated AUC of a linear classifier. `groups` are held out together
+    (blocks of time, see Session.blocks). NaN when a class is too small."""
     rng = np.random.default_rng(seed)
     keep = np.concatenate([rng.permutation(np.flatnonzero(y == c))[:cap] for c in (0, 1)])
     x, y, groups = x[keep], y[keep], groups[keep]
@@ -243,7 +312,7 @@ def cv_auc(x: np.ndarray, y: np.ndarray, groups: np.ndarray, seed: int, cap: int
     both = [g for g in np.unique(groups) if len(np.unique(y[groups == g])) == 2]
     try:
         if len(both) < 2:
-            raise ValueError("too few runs holding both classes")
+            raise ValueError("too few blocks holding both classes")
         cv = GroupKFold(n_splits=min(5, len(np.unique(groups))))
         p = cross_val_predict(clf, x, y, groups=groups, cv=cv, method="predict_proba")[:, 1]
     except ValueError:
@@ -276,13 +345,13 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
     use, rest = s.use, s.rest & s.use
     member = (assign == cluster) & use
     others = (assign != cluster) & (assign != REST) & ~np.isin(assign, list(artifact_clusters)) & use
-    runs = s.windows["run"].to_numpy()
+    blocks, clear = s.blocks(cfg.block_s)
     out = dict(auc_art_rest=np.nan, auc_art_others=np.nan, auc_emb=np.nan, auc_clean=np.nan,
                eye_sim=np.nan, hf_ratio=np.nan, cue_enrich=np.nan)
 
     def auc(features, a, b):
-        idx = np.flatnonzero(a | b)
-        return cv_auc(features[idx], a[idx].astype(int), runs[idx], cfg.seed)
+        idx = np.flatnonzero((a | b) & clear)
+        return cv_auc(features[idx], a[idx].astype(int), blocks[idx], cfg.seed)
 
     out["auc_emb"] = auc(z, member, rest)
     if s.artifacts is not None:
@@ -340,62 +409,78 @@ def _tags(w: pd.DataFrame) -> np.ndarray:
 
 
 def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> tuple[pd.DataFrame, dict]:
-    """(one row per cluster, one summary row) for a subject."""
+    """(one row per state, one summary row) for a subject."""
     first, later = sessions_of(store, subject)
     s1 = load_session(store, subject, first)
     model = fit_model(s1, cfg)
-    a1, z1, d1, _ = model.apply(s1)
-    ep1 = episodes(s1, a1)
+    r1 = model.apply(s1)
+    a1, ep1 = r1.assign, episodes(s1, r1.assign)
     s2 = load_session(store, subject, later[0]) if later else None
-    a2 = ep2 = None
+    r2 = ep2 = None
     if s2 is not None:
-        a2, _, _, _ = model.apply(s2, refit_rest=True)
-        ep2 = episodes(s2, a2)
-
-    # First pass of the veto: which clusters do the artifact features pick out from rest?
-    first_pass = {c: veto_checks(s1, a1, z1, c, cfg) for c in range(model.k) if ((a1 == c) & s1.use).any()}
-    artifact_clusters = frozenset(c for c, v in first_pass.items() if v["auc_art_rest"] > cfg.veto_auc)
+        r2 = model.apply(s2, refit_rest=True)
+        ep2 = episodes(s2, r2.assign)
 
     use1 = s1.use
+    states = sorted(c for c in model.states if ((a1 == c) & use1).any())
+    ratio1 = rest_ratios(s1, r1.raw, model.k)
+    ratio2 = rest_ratios(s2, r2.raw, model.k) if s2 is not None else None
+
+    # First pass of the veto: which states do the artifact features pick out from rest?
+    first_pass = {c: veto_checks(s1, a1, r1.z, c, cfg) for c in states}
+    artifact_states = frozenset(c for c, v in first_pass.items() if v["auc_art_rest"] > cfg.veto_auc)
+
     n_runs = s1.windows.loc[use1, "run"].nunique()
     tags, kinds = _tags(s1.windows), s1.windows["kind"].to_numpy()
     rows = []
-    for c in range(model.k):
+    for c in states:
         member = (a1 == c) & use1
-        if not member.any():
-            continue
         e = ep1[ep1["cluster"] == c]
         row = dict(
             subject=subject, cluster=c, n=int(member.sum()), share=float(member.sum() / use1.sum()),
-            novelty=float(np.median(d1[member]) / model.cutoff),
+            rest_ratio=float(ratio1[c]), novelty=float(np.median(r1.d2[member]) / r1.cutoff),
             span_s=float(e["span_s"].median()), n_episodes=len(e),
             run_coverage=float(e["run"].nunique() / n_runs),
         )
         sustained = row["span_s"] >= cfg.min_run_s
         replicated = row["n_episodes"] >= cfg.min_episodes and row["run_coverage"] >= cfg.min_run_coverage
         if s2 is not None:
-            m2 = (a2 == c) & s2.use
+            m2 = (r2.assign == c) & s2.use
             e2 = ep2[ep2["cluster"] == c]
             row["s2_share_ratio"] = float(m2.sum() / s2.use.sum() / row["share"])
             row["s2_span_s"] = float(e2["span_s"].median()) if len(e2) else 0.0
+            row["s2_rest_ratio"] = float(ratio2[c])
             lo, hi = cfg.occupancy_ratio
             replicated = replicated and lo <= row["s2_share_ratio"] <= hi and row["s2_span_s"] >= cfg.min_run_s
-        row.update(first_pass[c] if c in artifact_clusters
-                   else veto_checks(s1, a1, z1, c, cfg, artifact_clusters))
+            if model.mode == "cluster":      # still rare during rest on the second day
+                replicated = replicated and row["s2_rest_ratio"] <= cfg.max_rest_ratio
+        row.update(first_pass[c] if c in artifact_states
+                   else veto_checks(s1, a1, r1.z, c, cfg, artifact_states))
         row.update(sustained=sustained, replicated=replicated,
                    candidate=sustained and replicated and not row["veto"])
-        # Scoring only: what the cluster turned out to hold.
+        # Scoring only: what the state turned out to hold.
         top = pd.Series(tags[member]).value_counts(normalize=True)
         row.update(top_tag=top.index[0], purity=float(top.iloc[0]),
                    top_kind=pd.Series(kinds[member]).value_counts().index[0])
         rows.append(row)
     clusters = pd.DataFrame(rows)
 
-    summary = dict(subject=subject, k=model.k, novel_share=float(((a1 != REST) & use1).mean() / use1.mean()),
-                   novel_share_task=float((a1[s1.task] != REST).mean()), n_candidates=0,
-                   ari_s1=adjusted_rand_score(tags[s1.task], a1[s1.task]))
+    # How well can task windows be told from rest windows at all in this embedding?
+    # Uses timing (task vs rest), not classes. Near 0.5 means "novel against rest"
+    # has nothing to work with for this subject.
+    blocks, clear = s1.blocks(cfg.block_s)
+    idx = np.flatnonzero((s1.task | (s1.rest & use1)) & clear)
+    summary = dict(
+        subject=subject, k=model.k, n_states=len(states), n_candidates=0,
+        auc_task_rest=cv_auc(r1.z[idx], s1.task[idx].astype(int), blocks[idx], cfg.seed),
+        state_share_task=float((a1[s1.task] != REST).mean()),
+        state_share_rest=float((a1[s1.rest & use1] != REST).mean()),
+        ari_s1=adjusted_rand_score(tags[s1.task], a1[s1.task]),
+    )
     if s2 is not None:
-        summary["ari_s2"] = adjusted_rand_score(_tags(s2.windows)[s2.task], a2[s2.task])
+        summary["ari_s2"] = adjusted_rand_score(_tags(s2.windows)[s2.task], r2.assign[s2.task])
+    if model.mode == "cluster":
+        summary["rest_ratios"] = " ".join(f"{v:.2f}" for v in np.sort(ratio1[~np.isnan(ratio1)]))
     if len(clusters):
         summary["n_candidates"] = int(clusters["candidate"].sum())
         art = clusters["top_kind"] == "artifact"
@@ -424,8 +509,8 @@ def run_discovery(out_dir: str, dataset: str, role: str = "train", subjects: lis
         clusters, summary = discover_subject(store, subject, cfg)
         all_clusters.append(clusters)
         summaries.append(summary)
-        log.info("%s sub-%s: %d clusters, %d candidates, ARI %.3f", dataset, subject,
-                 summary["k"], summary["n_candidates"], summary["ari_s1"])
+        log.info("%s sub-%s: %d clusters, %d states, %d candidates, ARI %.3f", dataset, subject,
+                 summary["k"], summary["n_states"], summary["n_candidates"], summary["ari_s1"])
     clusters = pd.concat(all_clusters, ignore_index=True)
     summary = pd.DataFrame(summaries)
 
@@ -434,6 +519,6 @@ def run_discovery(out_dir: str, dataset: str, role: str = "train", subjects: lis
     tag = f"{dataset}_{'subset' if explicit else role}"
     clusters.to_csv(path / f"{tag}_clusters.csv", index=False)
     summary.to_csv(path / f"{tag}_summary.csv", index=False)
-    (path / f"{tag}_config.json").write_text(json.dumps(vars(cfg), indent=1))
+    (path / f"{tag}_config.json").write_text(json.dumps(vars(cfg), indent=1, default=list))
     log.info("wrote %s", path / f"{tag}_clusters.csv")
     return clusters, summary

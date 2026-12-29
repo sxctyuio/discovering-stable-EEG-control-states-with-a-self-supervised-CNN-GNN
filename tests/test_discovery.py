@@ -69,9 +69,29 @@ def test_cv_auc():
     assert discovery.cv_auc(separable, y, groups, 0) > 0.95
     assert 0.35 < discovery.cv_auc(rng.standard_normal((400, 3)), y, groups, 0) < 0.65
     assert np.isnan(discovery.cv_auc(separable[:210], y[:210], groups[:210], 0))    # 10 positives
-    # a class confined to one run still gets a score (falls back to stratified folds)
+    # a class confined to one group still gets a score (falls back to stratified folds)
     one_run = np.where(y == 1, "z", groups)
     assert discovery.cv_auc(separable, y, one_run, 0) > 0.95
+
+
+def test_blocks_split_runs_in_time_and_do_not_overlap():
+    starts = np.arange(0, 70, 0.5)
+    s = _session(["00"] * len(starts) + ["01"] * 4, list(starts) + [0, .5, 1, 1.5], [False] * (len(starts) + 4))
+    ids, clear = s.blocks(30.0)
+    assert list(pd.unique(ids)) == ["00_0", "00_1", "00_2", "01_0"]
+    # the first three windows of each block (starts 0, 0.5, 1.0) reach back into the block before
+    assert not clear[:3].any() and clear[3] and not clear[60:63].any() and clear[63]
+    kept = starts[clear[:len(starts)]]
+    last_of_block_0, first_of_block_1 = kept[kept < 30].max(), kept[kept >= 30].min()
+    assert last_of_block_0 + s.length_s <= first_of_block_1          # no shared samples
+
+
+def test_rest_ratio():
+    s = _session(["00"] * 8, np.arange(8) * 0.5, [False] * 8)
+    s.windows["task_free"] = [True, True, True, True, False, False, False, False]
+    raw = np.array([0, 0, 0, 1, 1, 1, 2, 2])
+    # half the windows are rest; cluster 0 is all rest, cluster 1 a third, cluster 2 none
+    assert np.allclose(discovery.rest_ratios(s, raw, 3), [2.0, 2 / 3, 0.0])
 
 
 @pytest.fixture
@@ -84,8 +104,10 @@ def sim_data(cfg):
 
 def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, tmp_path, capsys):
     cfg = sim_data
-    clusters, summary = discovery.discover_subject(
-        WindowStore(cfg.out_dir, "sim"), "001", discovery.DiscoveryConfig())
+    store = WindowStore(cfg.out_dir, "sim")
+    clusters, summary = discovery.discover_subject(store, "001", discovery.DiscoveryConfig())
+    assert (clusters.rest_ratio <= 0.5).all() and summary["auc_task_rest"] > 0.75
+    assert summary["state_share_task"] > 5 * summary["state_share_rest"]
 
     jaw = clusters[clusters.top_tag == "jaw_clench"]
     assert len(jaw) == 1 and jaw.purity.iloc[0] > 0.7
@@ -110,6 +132,13 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
     assert code == 0 and "jaw_clench" in out and "per subject" in out
     saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
     assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()
+
+    # the older window-by-window novelty is still available
+    by_window, summary_w = discovery.discover_subject(store, "001", discovery.DiscoveryConfig(novelty="window"))
+    assert len(by_window) >= 2 and "rest_ratios" not in summary_w
+    assert not by_window[by_window.top_tag.isin(ARTIFACT_CLASSES)].candidate.any()
+    with pytest.raises(ValueError):
+        discovery.discover_subject(store, "001", discovery.DiscoveryConfig(novelty="both"))
 
 
 def test_discovery_without_a_wide_copy_skips_the_artifact_checks(sim_data):
