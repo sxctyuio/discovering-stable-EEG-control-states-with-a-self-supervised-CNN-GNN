@@ -432,7 +432,17 @@ sessions:
 | 6 12 clusters | Discovery's cluster count: these are discovery's clusters |
 | 7 states only | Only clusters that are rare in rest count. This is what discovery reports |
 
-The step where the agreement drops is the one to fix. `ami` (adjusted mutual
+Step 7 is then repeated with the "rare in rest" test changed and the clusters
+left alone: a looser limit (0.75 and 1.0 in place of 0.5), and rest counted
+only in the calibration runs or only between trials. A last table lists
+discovery's clusters with their largest class and how common each is in the
+two kinds of rest (`results/parity/<dataset>_<role>_clusters.csv`).
+
+The step where the agreement drops is the one to fix. On BCI IV 2a (six
+training subjects, eye-cleaned) the first six steps cost little (ARI 0.18 to
+0.14 on the first session, 0.15 to 0.15 on the second) and step 7 costs
+nearly everything (0.03): discovery's clusters hold the classes, and the
+"rare in rest" test drops them. `ami` (adjusted mutual
 information) suffers less than ARI from there being more clusters than
 classes; "baseline, 12 clusters" shows what the cluster count alone costs.
 This is a measurement that uses the class labels. It changes nothing in

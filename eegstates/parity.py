@@ -17,6 +17,23 @@ scores every step the same way, so the step that costs the agreement shows.
   7 states only         only clusters that are rare in rest count; the others
                         become "no state". This is what discovery reports.
 
+Step 7 is then repeated with the "rare in rest" test changed, the clusters
+staying as they are:
+
+  7, limit 0.75 / 1.0   a looser limit on how common a state may be in rest
+                        (discovery uses 0.5 of the overall rate)
+  7, rest = calibration rest counted only in the calibration runs (eyes open,
+                        before the trials), not between trials
+  7, rest = between trials   the reverse
+
+Rest between trials is the seconds just after one task and just before the
+next, so it may hold what the task leaves behind. If the classes come back
+with "rest = calibration", that is why they were being dropped.
+
+ladder_subject also returns one row per cluster: how many task windows it
+holds, its largest class and that class's share, and how common it is in each
+kind of rest.
+
 Scoring is on the pure task windows, against the class labels: agreement on the
 first session (the one fitted on) and on the second (the embedding and clusters
 frozen, the rest model refitted, as discovery does). `ami` is adjusted mutual
@@ -42,10 +59,27 @@ from .discovery import DiscoveryConfig, _tags, fit_model, fit_rest, load_session
 from .store import WindowStore
 
 STEPS = ["1 baseline", "baseline, 12 clusters", "2 PCA on all windows", "3 rest whitening",
-         "4 fit on non-rest", "5 fit on all windows", "6 12 clusters", "7 states only"]
+         "4 fit on non-rest", "5 fit on all windows", "6 12 clusters", "7 states only",
+         "7, limit 0.75", "7, limit 1.0", "7, rest = calibration", "7, rest = between trials"]
 
 
-def ladder_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | None = None) -> list[dict]:
+def _ratios(member_of: np.ndarray, use: np.ndarray, rest: np.ndarray, k: int) -> np.ndarray:
+    """Per cluster: its share of these rest windows over their overall share (see
+    discovery.rest_ratios). NaN when there are too few such rest windows to say."""
+    out = np.full(k, np.nan)
+    rest = rest & use
+    if rest.sum() < 50:
+        return out
+    base = rest.sum() / use.sum()
+    for c in range(k):
+        member = (member_of == c) & use
+        if member.any():
+            out[c] = (member & rest).sum() / member.sum() / base
+    return out
+
+
+def ladder_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | None = None) -> tuple[list[dict], list[dict]]:
+    """(one row per step, one row per cluster)."""
     cfg = cfg or DiscoveryConfig()
     first, later = sessions_of(store, subject)
     s1 = load_session(store, subject, first)
@@ -56,8 +90,8 @@ def ladder_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | None
     k_all = cfg.k or cfg.k_all
     rows = []
 
-    def score(step, c1, c2):
-        row = dict(subject=subject, step=step, ari_s1=adjusted_rand_score(y1, c1),
+    def score(step, c1, c2, n_states=np.nan):
+        row = dict(subject=subject, step=step, n_states=n_states, ari_s1=adjusted_rand_score(y1, c1),
                    ami_s1=adjusted_mutual_info_score(y1, c1))
         if c2 is not None:
             row.update(ari_s2=adjusted_rand_score(y2, c2), ami_s2=adjusted_mutual_info_score(y2, c2))
@@ -97,12 +131,50 @@ def ladder_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | None
     r1 = model.apply(s1)
     r2 = model.apply(s2, refit_rest=True) if s2 is not None else None
     score("6 12 clusters", r1.raw[s1.task], r2.raw[s2.task] if r2 is not None else None)
-    score("7 states only", r1.assign[s1.task], r2.assign[s2.task] if r2 is not None else None)
-    return rows
+    score("7 states only", r1.assign[s1.task], r2.assign[s2.task] if r2 is not None else None, len(model.states))
+
+    # Step 7 again, with the "rare in rest" test changed and the clusters left alone.
+    k = model.k
+    size = np.array([((r1.raw == c) & s1.use).sum() for c in range(k)])
+    calibration = s1.rest & (s1.windows["trial"] < 0).to_numpy()
+    between = s1.rest & (s1.windows["trial"] >= 0).to_numpy()
+    ratio = dict(all=_ratios(r1.raw, s1.use, s1.rest, k), calibration=_ratios(r1.raw, s1.use, calibration, k),
+                 between=_ratios(r1.raw, s1.use, between, k))
+
+    def states_only(name, ratios, limit):
+        if np.isnan(ratios).all():
+            rows.append(dict(subject=subject, step=name, n_states=np.nan))
+            return
+        states = [c for c in range(k) if size[c] >= cfg.min_cluster_size and ratios[c] <= limit]
+        keep = lambda raw: np.where(np.isin(raw, states), raw, -1)
+        score(name, keep(r1.raw[s1.task]), keep(r2.raw[s2.task]) if r2 is not None else None, len(states))
+
+    states_only("7, limit 0.75", ratio["all"], 0.75)
+    states_only("7, limit 1.0", ratio["all"], 1.0)
+    states_only("7, rest = calibration", ratio["calibration"], cfg.max_rest_ratio)
+    states_only("7, rest = between trials", ratio["between"], cfg.max_rest_ratio)
+
+    clusters = []
+    task_raw = r1.raw[s1.task]
+    for c in range(k):
+        mine = y1[task_raw == c]
+        top = pd.Series(mine).value_counts()
+        clusters.append(dict(
+            subject=subject, cluster=c, n=int(size[c]), n_task=int(len(mine)),
+            task_share=len(mine) / max(len(task_raw), 1),
+            top_class=top.index[0] if len(top) else "", purity=top.iloc[0] / len(mine) if len(mine) else np.nan,
+            rest_ratio=ratio["all"][c], ratio_calibration=ratio["calibration"][c], ratio_between=ratio["between"][c],
+            state=c in model.states))
+    rest_counts = dict(subject=subject, rest_calibration=int((calibration & s1.use).sum()),
+                       rest_between=int((between & s1.use).sum()), task=int(s1.task.sum()))
+    for row in clusters:
+        row.update({k_: v for k_, v in rest_counts.items() if k_ != "subject"})
+    return rows, clusters
 
 
 def run_ladder(out_dir: str, dataset: str, role: str = "train", subjects: list[str] | None = None,
-               results_dir: str = "results/parity", cfg: DiscoveryConfig | None = None) -> pd.DataFrame:
+               results_dir: str = "results/parity",
+               cfg: DiscoveryConfig | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     from pathlib import Path
 
     from .baselines import subjects_with_role
@@ -112,8 +184,15 @@ def run_ladder(out_dir: str, dataset: str, role: str = "train", subjects: list[s
     subjects = subjects or subjects_with_role(store, role)
     if not subjects:
         raise ValueError(f"no '{role}' subjects in {dataset}; has prep been run?")
-    table = pd.DataFrame([row for subject in subjects for row in ladder_subject(store, subject, cfg)])
+    steps, clusters = [], []
+    for subject in subjects:
+        a, b = ladder_subject(store, subject, cfg)
+        steps += a
+        clusters += b
+    table, clusters = pd.DataFrame(steps), pd.DataFrame(clusters)
     path = Path(results_dir)
     path.mkdir(parents=True, exist_ok=True)
-    table.to_csv(path / f"{dataset}_{'subset' if explicit else role}.csv", index=False)
-    return table
+    tag = f"{dataset}_{'subset' if explicit else role}"
+    table.to_csv(path / f"{tag}.csv", index=False)
+    clusters.to_csv(path / f"{tag}_clusters.csv", index=False)
+    return table, clusters

@@ -261,13 +261,23 @@ def parity(args, cfg: Config) -> int:
     if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
         return summary(args.dataset, cfg)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
-    table = run_ladder(cfg.out_dir, args.dataset, role=args.role, subjects=subjects, results_dir=args.results_dir)
-    measures = [c for c in ("ari_s1", "ari_s2", "ami_s1", "ami_s2") if c in table]
+    table, clusters = run_ladder(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                                 results_dir=args.results_dir)
+    measures = [c for c in ("n_states", "ari_s1", "ari_s2", "ami_s1", "ami_s2") if c in table]
     print("\nclass agreement, from the baseline to discovery one step at a time (mean over subjects)")
-    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
-        print(table.groupby("step")[measures].mean().loc[STEPS].to_string())
+    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
+        print(table.groupby("step")[measures].mean().loc[STEPS].fillna("").to_string())
         print("\nfirst-session ARI per subject")
-        print(table.pivot(index="step", columns="subject", values="ari_s1").loc[STEPS].to_string())
+        print(table.pivot(index="step", columns="subject", values="ari_s1").loc[STEPS].fillna("").to_string())
+    counts = clusters.groupby("subject")[["rest_calibration", "rest_between", "task"]].first()
+    print("\nwindows per subject, first session: rest in the calibration runs, rest between trials, task")
+    print(counts.to_string())
+    shown = clusters[clusters["n_task"] >= 30].sort_values(["subject", "purity"], ascending=[True, False])
+    print("\ndiscovery's clusters that hold at least 30 task windows "
+          "(ratio: how common in that kind of rest; 1 = as common as anywhere)")
+    with pd.option_context("display.width", 220, "display.float_format", "{:.2f}".format):
+        print(shown[["subject", "cluster", "n_task", "task_share", "top_class", "purity", "rest_ratio",
+                     "ratio_calibration", "ratio_between", "state"]].fillna("").to_string(index=False))
     return 0
 
 

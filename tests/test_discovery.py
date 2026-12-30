@@ -236,9 +236,20 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
 
     # the walk from the baseline to discovery, one step at a time
     from eegstates import parity
-    ladder = pd.DataFrame(parity.ladder_subject(store, "001")).set_index("step")
+    steps, per_cluster = parity.ladder_subject(store, "001")
+    ladder = pd.DataFrame(steps).set_index("step")
+    per_cluster = pd.DataFrame(per_cluster)
+    assert len(per_cluster) == 12 and per_cluster.state.sum() == summary["n_states"]
+    assert (per_cluster.rest_calibration > 0).all() and (per_cluster.rest_between > 0).all()
+    assert per_cluster[["rest_ratio", "ratio_between"]].notna().all().all()
+    # too few calibration rest windows in this small dataset to judge by them alone
+    assert (per_cluster.rest_calibration < 50).all() and per_cluster.ratio_calibration.isna().all()
+    assert np.isnan(ladder.loc["7, rest = calibration", "ari_s1"])
+    assert (per_cluster.rest_ratio[per_cluster.state] <= 0.5).all()
+    assert ladder.loc["7, limit 1.0", "n_states"] >= ladder.loc["7 states only", "n_states"]
     assert list(ladder.index) == parity.STEPS
-    assert ladder.loc["1 baseline", "ari_s1"] > 0.2 and ladder[["ari_s2", "ami_s1", "ami_s2"]].notna().all().all()
+    assert ladder.loc["1 baseline", "ari_s1"] > 0.2
+    assert ladder.drop("7, rest = calibration")[["ari_s2", "ami_s1", "ami_s2"]].notna().all().all()
     # the last two steps are discovery's own clusters and states
     assert abs(ladder.loc["7 states only", "ari_s1"] - summary["ari_s1"]) < 1e-9
     code = main(["parity", "--dataset", "sim", "--out-dir", cfg.out_dir, "--results-dir", str(tmp_path / "par")])
