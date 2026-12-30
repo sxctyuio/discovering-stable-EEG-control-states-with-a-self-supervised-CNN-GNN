@@ -9,6 +9,7 @@
     python -m eegstates discover --dataset bnci2a
     python -m eegstates prep --dataset bnci2a --eog-regression --out-dir data/processed_clean
     python -m eegstates artifact-check --dataset bnci2a
+    python -m eegstates parity --dataset bnci2a --out-dir data/processed_clean
 """
 
 from __future__ import annotations
@@ -251,10 +252,29 @@ def artifact_check(args, cfg: Config) -> int:
     return 0
 
 
+def parity(args, cfg: Config) -> int:
+    try:
+        from .parity import STEPS, run_ladder
+    except ImportError as err:
+        print(f"{err}\nThis needs scikit-learn. Install it with:  pip install -e '.[baselines]'")
+        return 1
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
+    table = run_ladder(cfg.out_dir, args.dataset, role=args.role, subjects=subjects, results_dir=args.results_dir)
+    measures = [c for c in ("ari_s1", "ari_s2", "ami_s1", "ami_s2") if c in table]
+    print("\nclass agreement, from the baseline to discovery one step at a time (mean over subjects)")
+    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
+        print(table.groupby("step")[measures].mean().loc[STEPS].to_string())
+        print("\nfirst-session ARI per subject")
+        print(table.pivot(index="step", columns="subject", values="ari_s1").loc[STEPS].to_string())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline", "discover", "artifact-check"):
+    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -280,6 +300,10 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--device", default="auto", help="eegnet only: auto, cpu, mps, cuda")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/baselines")
+        if name == "parity":
+            p.add_argument("--role", default="train", choices=["train", "test", "all"])
+            p.add_argument("--subjects", type=int, nargs="+", default=None)
+            p.add_argument("--results-dir", default="results/parity")
         if name == "artifact-check":
             p.add_argument("--role", default="train", choices=["train", "test", "all"])
             p.add_argument("--subjects", type=int, nargs="+", default=None)
@@ -326,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
         return discover(args, cfg)
     if args.command == "artifact-check":
         return artifact_check(args, cfg)
+    if args.command == "parity":
+        return parity(args, cfg)
     return summary(args.dataset, cfg)
 
 

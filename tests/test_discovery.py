@@ -233,6 +233,16 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
     out = capsys.readouterr().out
     assert code == 0 and "mean over sessions" in out and "all 2 sessions pooled" in out
     assert (tmp_path / "check" / "sim_train.csv").exists()
+
+    # the walk from the baseline to discovery, one step at a time
+    from eegstates import parity
+    ladder = pd.DataFrame(parity.ladder_subject(store, "001")).set_index("step")
+    assert list(ladder.index) == parity.STEPS
+    assert ladder.loc["1 baseline", "ari_s1"] > 0.2 and ladder[["ari_s2", "ami_s1", "ami_s2"]].notna().all().all()
+    # the last two steps are discovery's own clusters and states
+    assert abs(ladder.loc["7 states only", "ari_s1"] - summary["ari_s1"]) < 1e-9
+    code = main(["parity", "--dataset", "sim", "--out-dir", cfg.out_dir, "--results-dir", str(tmp_path / "par")])
+    assert code == 0 and "7 states only" in capsys.readouterr().out
     saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
     assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()
 

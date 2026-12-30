@@ -410,6 +410,34 @@ planted, so no more often than an ordinary trial lands there. About a quarter
 of the planted brain windows landed in no state at all, which is discovery
 missing them, not the veto rejecting them.
 
+## Where discovery loses the classes
+
+```bash
+python -m eegstates parity --dataset bnci2a --out-dir data/processed_clean
+```
+
+The k-means baseline and discovery start from the same covariance features,
+yet the baseline's clusters agree with the hidden classes far better (0.18
+against 0.03 on BCI IV 2a). `parity` walks from one to the other a step at a
+time and scores each step the same way, on the pure task windows of both
+sessions:
+
+| Step | What changes |
+| --- | --- |
+| 1 baseline | Scaler and PCA fitted on the task windows; k-means with as many clusters as classes, fitted on the task windows |
+| 2 PCA on all windows | The embedding is fitted on every window, as discovery's is |
+| 3 rest whitening | Distances are measured relative to how rest varies |
+| 4 fit on non-rest | The clusters are fitted on every window that is not rest |
+| 5 fit on all windows | ... and on the rest windows too |
+| 6 12 clusters | Discovery's cluster count: these are discovery's clusters |
+| 7 states only | Only clusters that are rare in rest count. This is what discovery reports |
+
+The step where the agreement drops is the one to fix. `ami` (adjusted mutual
+information) suffers less than ARI from there being more clusters than
+classes; "baseline, 12 clusters" shows what the cluster count alone costs.
+This is a measurement that uses the class labels. It changes nothing in
+discovery. On the simulated data the drop is at step 7 (0.46 to 0.32).
+
 ## Eye removal
 
 ```bash
