@@ -45,3 +45,9 @@ sim:
   blink_task_ratio: 1.0  # below 1: blinks are held back during a task
   eye_leak_gain: 1.0     # about 4 gives eye activity as strong as in BCI IV 2a
   seed: 0
+
+plant:                   # known states planted into real recordings, to test the veto
+  enabled: false         # true: needs its own out_dir
+  share: 0.1667          # of a session's cued trials, for each of the four planted states
+  snr_db: 0.0            # planted brain rhythms, against the recording's own 4-40 Hz level
+  seed: 0

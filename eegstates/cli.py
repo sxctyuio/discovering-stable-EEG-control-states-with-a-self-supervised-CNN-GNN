@@ -20,6 +20,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from .config import Config, load_config
@@ -66,10 +67,14 @@ def finalize(dataset: str, cfg: Config) -> pd.DataFrame:
 def prep(dataset: str, cfg: Config, subjects: list[int] | None = None) -> int:
     previous = Path(cfg.out_dir) / dataset / "config.json"
     if previous.exists():
-        was = bool(json.loads(previous.read_text()).get("eog_regression", False))
-        if was != cfg.eog_regression:
-            state = lambda on: "with eye removal" if on else "without eye removal"
-            print(f"{previous.parent} was prepared {state(was)}; this run is {state(cfg.eog_regression)}.\n"
+        old = json.loads(previous.read_text())
+        was = (bool(old.get("eog_regression", False)), bool(old.get("plant", {}).get("enabled", False)))
+        now = (cfg.eog_regression, cfg.plant.enabled)
+        if was != now:
+            def state(pair):
+                return (("with" if pair[0] else "without") + " eye removal, "
+                        + ("with" if pair[1] else "without") + " planted states")
+            print(f"{previous.parent} was prepared {state(was)}; this run is {state(now)}.\n"
                   f"Keep the two apart: give this one its own folder with --out-dir.")
             return 1
     subjects = subjects or all_subjects(dataset, cfg)
@@ -78,6 +83,11 @@ def prep(dataset: str, cfg: Config, subjects: list[int] | None = None) -> int:
         try:
             for session, recordings in LOADERS[dataset].iter_sessions(subject, cfg):
                 t0 = time.time()
+                if cfg.plant.enabled:
+                    from .plant import plant_session
+                    counts = plant_session(recordings, cfg)
+                    log.info("%s sub-%03d ses-%s planted: %s", dataset, subject, session,
+                             ", ".join(f"{n} trials {name}" for name, n in counts.items()))
                 windows = preprocess_session(recordings, cfg)
                 minutes = sum(r.duration_s for r in recordings) / 60
                 log.info("%s sub-%03d ses-%s: %d runs, %.1f min, %d windows (%.1f s)",
@@ -163,8 +173,8 @@ def discover(args, cfg: Config) -> int:
                            n_components=args.components, min_run_s=args.min_run_s,
                            eye_veto=args.eye_veto, seed=args.seed)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
-    clusters, table = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
-                                    results_dir=args.results_dir, cfg=dcfg)
+    clusters, table, fates = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                                           results_dir=args.results_dir, cfg=dcfg)
     # Last row: counts are totals, everything else a mean.
     last = table.drop(columns=["eye_cleaned"]).mean(numeric_only=True).to_dict()
     counts = ["n_states", "n_candidates"]
@@ -183,6 +193,31 @@ def discover(args, cfg: Config) -> int:
             print(clusters[[c for c in CLUSTER_COLUMNS if c in clusters.columns]].to_string(index=False))
         print("\nper subject")
         print(table.fillna("").to_string(index=False))
+    from .plant import planted_summary, planted_verdict
+    prepared = Path(cfg.out_dir) / args.dataset / "config.json"
+    how = json.loads(prepared.read_text()) if prepared.exists() else {}
+    if how.get("plant", {}).get("enabled", False):
+        eye_removed = bool(how.get("eog_regression")) and how.get("eog_regression_scale", 1.0) >= 1.0
+        planted = planted_summary(fates, clusters, n_subjects=int((table["subject"] != "all").sum()),
+                                  eye_removed=eye_removed)
+        planted.to_csv(Path(args.results_dir) / "planted.csv", index=False)
+        print("\nplanted states, counted in windows (a brain state should be kept, an artifact vetoed)")
+        with pd.option_context("display.width", 200, "display.float_format", "{:.2f}".format):
+            print(planted.fillna("").to_string(index=False))
+        v = planted_verdict(fates, eye_removed)
+        for truth, want in (("artifact", "vetoed"), ("brain", "kept")):
+            d = v[truth]
+            if d["placed"]:
+                print(f"planted {truth} windows that landed in a state: {d[want]} of {d['placed']} {want} "
+                      f"({100 * d[want] / d['placed']:.0f} %); {d['windows'] - d['placed']} of {d['windows']} "
+                      f"landed in no state")
+            else:
+                print(f"planted {truth} windows: none of {d['windows']} landed in a state")
+        if v["unplanted"]["windows"]:
+            print(f"for comparison, {100 * v['unplanted']['kept'] / v['unplanted']['windows']:.0f} % of the windows "
+                  f"of trials with nothing planted landed in a kept state")
+        if eye_removed:
+            print("planted_eye was subtracted again by the eye removal, so it is not counted as an artifact here")
     return 0
 
 
@@ -195,20 +230,24 @@ def artifact_check(args, cfg: Config) -> int:
     if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
         return summary(args.dataset, cfg)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
-    table = run_flagged_trials(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
-                               results_dir=args.results_dir, seed=args.seed)
+    table, pooled = run_flagged_trials(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                                       results_dir=args.results_dir, seed=args.seed)
     if table.empty:
         print("No wide-band copy for this dataset, so there are no artifact features to check.")
         return 1
+    shown = ["subject", "session", "n_trials", "flagged_trials", "auc", "level", "feature",
+             "auc_trial", "level_trial", "feature_trial"]
     print("\nartifact features against the trials the dataset marks as contaminated")
-    with pd.option_context("display.width", 200, "display.float_format", "{:.2f}".format):
-        print(table.fillna("").to_string(index=False))
-    scored = table.dropna(subset=["auc"])
-    if scored.empty:
-        print("\nNo session has enough marked trials (20 windows of each kind) to score.")
-    else:
-        print(f"\nmean over {len(scored)} sessions: auc {scored['auc'].mean():.2f}, "
-              f"eye channels alone {scored['auc_eye'].mean():.2f}, the rest alone {scored['auc_other'].mean():.2f}")
+    print("(auc, level: windows inside the task period; *_trial: the worst window anywhere in the trial)")
+    with pd.option_context("display.width", 220, "display.float_format", "{:.2f}".format):
+        print(table[shown].fillna("").to_string(index=False))
+    print(f"\nmean over sessions: per window auc {table['auc'].mean():.2f}, level {table['level'].mean():.2f}; "
+          f"per trial auc {table['auc_trial'].mean():.2f}, level {table['level_trial'].mean():.2f} "
+          f"(eye channels alone {table['auc_trial_eye'].mean():.2f}, the rest alone "
+          f"{table['auc_trial_other'].mean():.2f})")
+    if not np.isnan(pooled["auc_trial"]):
+        print(f"all {pooled['n_sessions']} sessions pooled, each scored by a classifier fitted on the others: "
+              f"per trial auc {pooled['auc_trial']:.2f} ({pooled['flagged_trials']} marked of {pooled['n_trials']} trials)")
     return 0
 
 
@@ -226,6 +265,10 @@ def main(argv: list[str] | None = None) -> int:
                            help="use only the files in this folder; never download")
             p.add_argument("--eog-regression", action="store_true",
                            help="subtract eye activity from the EEG first; needs its own --out-dir")
+            p.add_argument("--eog-regression-scale", type=float, default=None,
+                           help="with --eog-regression: subtract only this fraction, to test the veto")
+            p.add_argument("--plant", action="store_true",
+                           help="plant known states into the recordings, to test the veto; needs its own --out-dir")
         if name == "baseline":
             p.add_argument("--method", required=True, choices=["kmeans", "eegnet"])
             p.add_argument("--features", default="bandpower", choices=["bandpower", "riemann"],
@@ -272,6 +315,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg.datasets[args.dataset].raw_dir = args.raw_dir
         if args.eog_regression:
             cfg.eog_regression = True
+        if args.eog_regression_scale is not None:
+            cfg.eog_regression_scale = args.eog_regression_scale
+        if args.plant:
+            cfg.plant.enabled = True
         return prep(args.dataset, cfg, args.subjects)
     if args.command == "baseline":
         return baseline(args, cfg)

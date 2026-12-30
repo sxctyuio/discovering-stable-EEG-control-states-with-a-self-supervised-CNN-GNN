@@ -21,6 +21,7 @@
  "veto_auc": 0.7,
  "max_home_share": 0.8,
  "eye_similarity": 0.7,
+ "eye_explained": 0.35,
  "cue_enrichment": 2.0,
  "eye_veto": "auto",
  "seed": 0

@@ -329,13 +329,86 @@ python -m eegstates artifact-check --dataset bnci2a
 ```
 
 BCI IV 2a comes with a mark on every trial an expert judged contaminated.
-`artifact-check` asks how well the artifact features find those trials: a
-cross-validated AUC with whole trials held out, for all features (`auc`), the
-eye channels alone (`auc_eye`) and the rest alone (`auc_other`). `level` and
-`feature` are the one-sided score the veto uses. This scores the features, not
-the state-level veto, and the marks are one person's judgement by eye, so it
-is a sanity check and not a ceiling. On the simulated data, where the cued
-artifact trials are marked, `auc` is 1.00.
+`artifact-check` asks how well the artifact features find those trials. A
+mark belongs to a whole trial and does not say where in it the artifact was,
+so there are two ways of scoring:
+
+| Columns | Scored on |
+| --- | --- |
+| `auc`, `level`, `feature` | The windows inside the task period, each on its own. A marked trial whose artifact fell outside them counts against the features unfairly |
+| `auc_trial`, `level_trial`, `feature_trial` | The worst window anywhere in the trial, fixation and the seconds after the cue included |
+
+The AUCs are cross-validated with whole trials held out (blank where a session
+has fewer than 20 marked windows or 10 marked trials). The levels are the
+one-sided score the veto uses and need no fitting. The last line pools every
+session, scoring each with a classifier fitted on the others. This scores the
+features, not the state-level veto, and the marks are one person's judgement
+by eye, so it is a sanity check and not a ceiling. On the simulated data,
+where the cued artifact trials are marked, every AUC is 1.00.
+
+**On real data, with known states planted in.**
+
+```bash
+python -m eegstates prep --dataset bnci2a --plant --out-dir data/processed_planted
+python -m eegstates discover --dataset bnci2a --out-dir data/processed_planted --results-dir results/discovery_planted
+```
+
+`--plant` adds a known signal to a random two thirds of each session's cued
+trials, for the length of the task period, and renames those trials after it
+(see `eegstates/plant.py`):
+
+| Planted | What is added | The veto should |
+| --- | --- | --- |
+| `planted_beta_Cz` | A 20 Hz rhythm from a source under Cz, as strong as the session's own 4-40 Hz level there | Keep it |
+| `planted_theta_Fz` | A 6 Hz rhythm from a source under Fz, likewise; a tenth of it reaches the eye channels | Keep it |
+| `planted_jaw` | Jaw-muscle noise, 20-110 Hz, strongest at the temples | Veto it |
+| `planted_eye` | Pieces of the session's own eye-movement run, replayed: into the eye channels, and into the EEG through the fitted leakage coefficients | Veto it |
+
+Which trial gets which is random and unrelated to the trial's real class. The
+planted copy needs its own `--out-dir`, like the eye-cleaned one, and the two
+combine:
+
+```bash
+python -m eegstates prep --dataset bnci2a --plant --eog-regression --out-dir data/processed_planted_clean
+python -m eegstates prep --dataset bnci2a --plant --eog-regression --eog-regression-scale 0.5 --out-dir data/processed_planted_half
+```
+
+With full eye removal the replayed eye movements are subtracted again
+exactly, so `planted_eye` should leave no state behind; with the scale at 0.5
+half of it stays in, which is the case the eye check for cleaned data is for.
+
+On a planted dataset `discover` adds a table counted in windows, because a
+state can hold several labels and a label can be spread over several states:
+
+| Column | Meaning |
+| --- | --- |
+| `found` | Share of the planted windows that landed in any state |
+| `kept`, `vetoed` | Share that landed in a state the veto let through, or in a vetoed one |
+| `candidate` | Share that landed in a candidate |
+| `right` | Of the windows that landed in a state, the share judged correctly |
+| `subjects` | Subjects in which at least half its windows landed in a state |
+| `checks` | Which checks fired on the states made mostly of it |
+
+The veto judges states, not windows, and a planted trial still holds whatever
+the brain was doing in it. So read `kept` for an artifact against the last
+row, `(nothing planted)`: how often an ordinary cued trial lands in a kept
+state. `<dataset>_<role>_fates.csv` has the same counts for every label.
+
+Planting on top of the simulated dataset (strong eye leakage, blinks held
+back, six subjects):
+
+| Data | Planted brain windows in a state: kept | Planted artifact windows in a state: vetoed |
+| --- | --- | --- |
+| Plain | 552 of 552 | 707 of 729 (97 %) |
+| Eye-cleaned | 587 of 587 | 364 of 366 (99 %; jaw only, the eye movements are subtracted) |
+| Half-cleaned | 586 of 587 | 603 of 667 (90 %) |
+
+Every planted jaw window landed in a vetoed state. The artifact windows that
+landed in a kept state are replayed eye movements: 6 % of them on plain data
+and 18 % on half-cleaned data, against 23-25 % for trials with nothing
+planted, so no more often than an ordinary trial lands there. About a quarter
+of the planted brain windows landed in no state at all, which is discovery
+missing them, not the veto rejecting them.
 
 ## Eye removal
 
@@ -405,12 +478,14 @@ subject was told to do.
 - Tested on real data: preprocessing of BCI IV 2a (9 subjects, 95,659 windows)
   and PhysioNet (109 subjects, 344,870 windows), with the eyes-open and
   eyes-closed labels of both confirmed from the signal; both baselines and
-  cluster-level discovery and eye removal on the six `train` subjects of 2a,
-  with the veto that compared states with rest (it vetoed every state; the
-  class agreement of the baseline and the task-versus-rest separation both
-  survived eye removal).
-- Not tested: the veto against known truth on real recordings (states planted
-  into real data); `artifact-check` on real data;
+  cluster-level discovery and eye removal on the six `train` subjects of 2a
+  (class agreement of the baseline and the task-versus-rest separation both
+  survive eye removal; two candidates on the eye-cleaned data, one a beta
+  state over C3 during imagery, one eyes-closed alpha); `artifact-check` per
+  window on the same subjects (mean AUC 0.68).
+- Not tested: planting on real recordings (it runs through the 2a loader on
+  made-up files in the real format; its results above are on simulated
+  recordings);
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

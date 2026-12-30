@@ -219,13 +219,19 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
     assert out.strip().splitlines()[-1].split()[0] == "all"          # the last row holds totals
 
     # the artifact features find the trials the simulation marks as contaminated
-    flagged = pd.DataFrame(discovery.flagged_trials(store, "001"))
+    rows, pooled = discovery.flagged_trials(store, "001")
+    flagged = pd.DataFrame(rows)
     assert list(flagged.session) == ["1", "2"]
     assert (flagged.n_trials == 96).all() and (flagged.flagged_trials == 32).all()     # 2 of 6 classes
     assert (flagged.auc > 0.95).all() and (flagged.level > 0.7).all()
+    # per trial: the worst window anywhere in the trial
+    assert (flagged.auc_trial > 0.95).all() and (flagged.level_trial > 0.7).all()
+    assert [p[0].shape for p in pooled] == [(96, len(discovery.load_session(store, "001", "1").artifact_names))] * 2
+    assert all(p[1].sum() == 32 for p in pooled)
     code = main(["artifact-check", "--dataset", "sim", "--out-dir", cfg.out_dir,
                  "--results-dir", str(tmp_path / "check")])
-    assert code == 0 and "mean over 2 sessions" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert code == 0 and "mean over sessions" in out and "all 2 sessions pooled" in out
     assert (tmp_path / "check" / "sim_train.csv").exists()
     saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
     assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()

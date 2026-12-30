@@ -364,13 +364,14 @@ def episodes(s: Session, assign: np.ndarray) -> pd.DataFrame:
 # veto
 # ----------------------------------------------------------------------------
 
-def cv_auc(x: np.ndarray, y: np.ndarray, groups: np.ndarray, seed: int, cap: int = 2000) -> float:
+def cv_auc(x: np.ndarray, y: np.ndarray, groups: np.ndarray, seed: int, cap: int = 2000,
+           min_class: int = 20) -> float:
     """Cross-validated AUC of a linear classifier. `groups` are held out together
     (blocks of time, see Session.blocks). NaN when a class is too small."""
     rng = np.random.default_rng(seed)
     keep = np.concatenate([rng.permutation(np.flatnonzero(y == c))[:cap] for c in (0, 1)])
     x, y, groups = x[keep], y[keep], groups[keep]
-    if min((y == 0).sum(), (y == 1).sum()) < 20:
+    if min((y == 0).sum(), (y == 1).sum()) < min_class:
         return float("nan")
     clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
     both = [g for g in np.unique(groups) if len(np.unique(y[groups == g])) == 2]
@@ -414,7 +415,7 @@ def comparison_windows(s: Session, member: np.ndarray, cfg: DiscoveryConfig) -> 
 
 
 def artifact_level(features: np.ndarray, names: list[str], member: np.ndarray,
-                   reference: np.ndarray) -> tuple[float, str]:
+                   reference: np.ndarray, min_n: int = 20) -> tuple[float, str]:
     """How much more artifact activity the state's windows show than the reference
     windows: (level, the feature it comes from).
 
@@ -426,7 +427,7 @@ def artifact_level(features: np.ndarray, names: list[str], member: np.ndarray,
     reference is not made of artifacts, and a classifier, which cannot tell the
     two directions apart, would veto it all the same.
     """
-    if member.sum() < 20 or reference.sum() < 20:
+    if member.sum() < min_n or reference.sum() < min_n:
         return float("nan"), ""
     y = np.r_[np.ones(int(member.sum())), np.zeros(int(reference.sum()))]
     best, best_name = -1.0, ""
@@ -566,7 +567,10 @@ def _tags(w: pd.DataFrame) -> np.ndarray:
 
 
 def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> tuple[pd.DataFrame, dict]:
-    """(one row per state, one summary row) for a subject."""
+    """(one row per state, one summary row) for a subject.
+
+    summary["fates"] is scoring only: for each label, where its task windows
+    of the first session ended up (see window_fates)."""
     first, later = sessions_of(store, subject)
     s1 = load_session(store, subject, first)
     model = fit_model(s1, cfg)
@@ -666,68 +670,147 @@ def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> 
         keep = set(clusters.loc[clusters["candidate"], "cluster"])
         only = np.where(np.isin(a1, list(keep)), a1, REST)
         summary["ari_s1_candidates"] = adjusted_rand_score(tags[s1.task], only[s1.task])
+    summary["fates"] = window_fates(subject, tags[s1.task], kinds[s1.task], a1[s1.task], clusters)
     return clusters, summary
 
 
-def flagged_trials(store: WindowStore, subject: str, seed: int = 0) -> list[dict]:
+def window_fates(subject: str, tags: np.ndarray, kinds: np.ndarray, assign: np.ndarray,
+                 clusters: pd.DataFrame) -> list[dict]:
+    """Per label, how many of its task windows ended up in a state that was kept
+    (not vetoed), in a candidate, in a vetoed state, or in no state.
+
+    This is the scoring that does not depend on which label a state is named
+    after: a state can hold windows of several labels, and a label's windows
+    can be spread over several states."""
+    vetoed = set(clusters.loc[clusters["veto"] != "", "cluster"]) if len(clusters) else set()
+    candidate = set(clusters.loc[clusters["candidate"], "cluster"]) if len(clusters) else set()
+    states = set(clusters["cluster"]) if len(clusters) else set()
+    in_state = np.isin(assign, list(states))
+    in_vetoed = np.isin(assign, list(vetoed))
+    in_candidate = np.isin(assign, list(candidate))
+    rows = []
+    for tag in sorted(set(tags)):
+        mine = tags == tag
+        rows.append(dict(subject=subject, label=tag, kind=pd.Series(kinds[mine]).value_counts().index[0],
+                         n=int(mine.sum()), kept=int((mine & in_state & ~in_vetoed).sum()),
+                         candidate=int((mine & in_candidate).sum()), vetoed=int((mine & in_vetoed).sum()),
+                         no_state=int((mine & ~in_state).sum())))
+    return rows
+
+
+def trial_features(s: Session) -> tuple[np.ndarray, np.ndarray]:
+    """Per trial, the worst window: (features, marked).
+
+    Every window that lies mostly inside the trial counts, fixation and the
+    seconds after the cue included, because a mark on a trial does not say where
+    in the trial the artifact was. For each feature the largest value over those
+    windows is kept; for the signed gaze features, the largest distance from the
+    session's usual gaze.
+    """
+    w = s.windows
+    inside = ((w["trial"] >= 0) & (w["kind"] != "break")).to_numpy()
+    values = s.artifacts[inside].copy()
+    for j, name in enumerate(s.artifact_names):
+        if name.startswith("eog_mean_"):
+            values[:, j] = np.abs(values[:, j] - np.median(values[:, j]))
+    trials = w["trial"].to_numpy()[inside]
+    worst = pd.DataFrame(values).groupby(trials).max()
+    marked = pd.Series((w["flag"] > 0).to_numpy()[inside]).groupby(trials).max()
+    return worst.to_numpy(), marked.to_numpy().astype(int)
+
+
+def flagged_trials(store: WindowStore, subject: str, seed: int = 0) -> tuple[list[dict], list[tuple]]:
     """How well the artifact features find the trials the dataset itself marks as
-    contaminated (the `flag` column). One row per session.
+    contaminated (the `flag` column): (one row per session, per-trial data for pooling).
 
     This scores the features against a judgement made independently of them:
     in BCI IV 2a an expert marked trials by eye; in the simulation the cued
-    artifact trials are marked. AUCs are cross-validated with whole trials held
-    out. `level` is the one-sided score the veto uses (see artifact_level).
+    artifact trials are marked.
+
+    Two ways of scoring, because a mark belongs to a whole trial:
+      per window   only the windows inside the task period (auc, level, feature).
+                   A marked trial whose artifact fell outside them counts
+                   against the features unfairly.
+      per trial    the worst window anywhere in the trial (auc_trial,
+                   level_trial, feature_trial; see trial_features).
+    The AUCs are cross-validated with whole trials held out. The levels are the
+    one-sided score the veto uses (see artifact_level) and need no fitting, so
+    they are given even for sessions with few marked trials.
     """
     first, later = sessions_of(store, subject)
-    rows = []
+    rows, pooled = [], []
     for session in [first] + list(later):
         s = load_session(store, subject, session)
         if s.artifacts is None:
             continue
-        w = s.windows
+        w, names = s.windows, list(s.artifact_names)
         flagged = (w["flag"] > 0).to_numpy()
         trials = w["trial"].to_numpy()
-        row = dict(subject=subject, session=session, n_trials=int(len(np.unique(trials[s.task]))),
-                   flagged_trials=int(len(np.unique(trials[s.task & flagged]))), n_windows=int(s.task.sum()),
-                   auc=np.nan, auc_eye=np.nan, auc_other=np.nan, level=np.nan, feature="")
         idx = np.flatnonzero(s.task)
-        y, groups, eye = flagged[idx].astype(int), trials[idx], s.eye_columns
-        row["auc"] = cv_auc(s.artifacts[idx], y, groups, seed)
+        y, eye = flagged[idx].astype(int), s.eye_columns
+        worst, marked = trial_features(s)
+        row = dict(subject=subject, session=session, n_trials=int(len(marked)), flagged_trials=int(marked.sum()),
+                   auc=cv_auc(s.artifacts[idx], y, trials[idx], seed), level=np.nan, feature="",
+                   auc_trial=cv_auc(worst, marked, np.arange(len(marked)), seed, min_class=10),
+                   level_trial=np.nan, feature_trial="", auc_trial_eye=np.nan, auc_trial_other=np.nan)
+        row["level"], row["feature"] = artifact_level(s.artifacts, names, s.task & flagged, s.task & ~flagged)
+        row["level_trial"], row["feature_trial"] = artifact_level(worst, [n.replace("eog_mean_", "eog_gaze_")
+                                                                          for n in names],
+                                                                  marked == 1, marked == 0, min_n=5)
         if eye.any():
-            row["auc_eye"] = cv_auc(s.artifacts[idx][:, eye], y, groups, seed)
-            row["auc_other"] = cv_auc(s.artifacts[idx][:, ~eye], y, groups, seed)
-        row["level"], row["feature"] = artifact_level(s.artifacts, list(s.artifact_names),
-                                                      s.task & flagged, s.task & ~flagged)
+            row["auc_trial_eye"] = cv_auc(worst[:, eye], marked, np.arange(len(marked)), seed, min_class=10)
+            row["auc_trial_other"] = cv_auc(worst[:, ~eye], marked, np.arange(len(marked)), seed, min_class=10)
         rows.append(row)
-    return rows
+        # Put sessions on one scale before pooling: amplitudes differ between days.
+        centre = np.median(worst, axis=0)
+        spread = np.subtract(*np.percentile(worst, [75, 25], axis=0)) + 1e-9
+        pooled.append(((worst - centre) / spread, marked, f"{subject}-{session}"))
+    return rows, pooled
 
 
 def run_flagged_trials(out_dir: str, dataset: str, role: str = "train", subjects: list[str] | None = None,
-                       results_dir: str = "results/artifact_check", seed: int = 0) -> pd.DataFrame:
+                       results_dir: str = "results/artifact_check", seed: int = 0) -> tuple[pd.DataFrame, dict]:
+    """(per-session table, pooled result). The pooled AUC is per trial, over all
+    sessions together, each session scored by a classifier fitted on the others."""
     store = WindowStore(out_dir, dataset)
     explicit = bool(subjects)
     subjects = subjects or subjects_with_role(store, role)
     if not subjects:
         raise ValueError(f"no '{role}' subjects in {dataset}; has prep been run?")
-    table = pd.DataFrame([row for subject in subjects for row in flagged_trials(store, subject, seed)])
+    rows, parts = [], []
+    for subject in subjects:
+        r, p = flagged_trials(store, subject, seed)
+        rows += r
+        parts += p
+    table = pd.DataFrame(rows)
+    pooled = dict(n_sessions=len(parts), n_trials=0, flagged_trials=0, auc_trial=float("nan"))
+    if parts:
+        x = np.vstack([p[0] for p in parts])
+        y = np.concatenate([p[1] for p in parts])
+        groups = np.concatenate([[i] * len(p[1]) for i, p in enumerate(parts)])
+        pooled.update(n_trials=int(len(y)), flagged_trials=int(y.sum()))
+        if len(parts) >= 2:
+            pooled["auc_trial"] = cv_auc(x, y, groups, seed, cap=len(y))
     path = Path(results_dir)
     path.mkdir(parents=True, exist_ok=True)
     table.to_csv(path / f"{dataset}_{'subset' if explicit else role}.csv", index=False)
-    return table
+    return table, pooled
 
 
 def run_discovery(out_dir: str, dataset: str, role: str = "train", subjects: list[str] | None = None,
                   results_dir: str = "results/discovery",
-                  cfg: DiscoveryConfig | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                  cfg: DiscoveryConfig | None = None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """(states, per-subject summary, where each label's windows ended up)."""
     cfg = cfg or DiscoveryConfig()
     store = WindowStore(out_dir, dataset)
     explicit = bool(subjects)
     subjects = subjects or subjects_with_role(store, role)
     if not subjects:
         raise ValueError(f"no '{role}' subjects in {dataset}; has prep been run?")
-    all_clusters, summaries = [], []
+    all_clusters, summaries, fates = [], [], []
     for subject in subjects:
         clusters, summary = discover_subject(store, subject, cfg)
+        fates += summary.pop("fates")
         all_clusters.append(clusters)
         summaries.append(summary)
         log.info("%s sub-%s: %d clusters, %d states, %d candidates, ARI %.3f", dataset, subject,
@@ -740,6 +823,8 @@ def run_discovery(out_dir: str, dataset: str, role: str = "train", subjects: lis
     tag = f"{dataset}_{'subset' if explicit else role}"
     clusters.to_csv(path / f"{tag}_clusters.csv", index=False)
     summary.to_csv(path / f"{tag}_summary.csv", index=False)
+    fates = pd.DataFrame(fates)
+    fates.to_csv(path / f"{tag}_fates.csv", index=False)
     (path / f"{tag}_config.json").write_text(json.dumps(vars(cfg), indent=1, default=list))
     log.info("wrote %s", path / f"{tag}_clusters.csv")
-    return clusters, summary
+    return clusters, summary, fates

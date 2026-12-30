@@ -94,6 +94,15 @@ def _default_datasets() -> dict[str, DatasetCfg]:
 
 
 @dataclass
+class PlantCfg:
+    """Known states planted into real recordings, to test the veto (see plant.py)."""
+    enabled: bool = False
+    share: float = 1 / 6           # of a session's cued trials, for each of the four planted states
+    snr_db: float = 0.0            # planted brain rhythms, against the recording's own 4-40 Hz level
+    seed: int = 0
+
+
+@dataclass
 class Config:
     out_dir: str = "data/processed"
     download_dir: str = "data/raw"          # where fetched raw files are kept
@@ -109,6 +118,7 @@ class Config:
     wide_copy: WideCopyCfg = field(default_factory=WideCopyCfg)
     datasets: dict[str, DatasetCfg] = field(default_factory=_default_datasets)
     sim: SimCfg = field(default_factory=SimCfg)
+    plant: PlantCfg = field(default_factory=PlantCfg)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
