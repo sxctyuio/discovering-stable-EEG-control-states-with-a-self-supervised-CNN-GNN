@@ -161,6 +161,10 @@ def test_eye_check_on_cleaned_data_follows_the_subtracted_eye_activity():
     # the state looks like eye activity and had much more of it than rest: leftover leakage
     out = eye_sim(0.8 * eye_shape, 13.0, 0.0)
     assert out["eye_sim"] > 0.9 and "eye" in out["veto"]
+    # on cleaned data the check has its own threshold, lower than the plain-data one
+    mixed = eye_sim(0.8 * (0.5 * eye_shape + brain_shape), 13.0, 0.0)
+    assert 0.35 < mixed["eye_sim"] < 0.7 and "eye" in mixed["veto"]
+    assert "eye" not in discovery.veto_checks(s, assign, z, 0, discovery.DiscoveryConfig(eye_explained=0.7))["veto"]
     # same eye activity, but the state is a beta change at Cz
     out = eye_sim(0.8 * brain_shape, 13.0, 0.0)
     assert out["eye_sim"] < 0.2 and "eye" not in out["veto"] and out["peak"] == "beta@Cz"
@@ -212,6 +216,17 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
                  "--results-dir", str(tmp_path / "res")])
     out = capsys.readouterr().out
     assert code == 0 and "jaw_clench" in out and "per subject" in out
+    assert out.strip().splitlines()[-1].split()[0] == "all"          # the last row holds totals
+
+    # the artifact features find the trials the simulation marks as contaminated
+    flagged = pd.DataFrame(discovery.flagged_trials(store, "001"))
+    assert list(flagged.session) == ["1", "2"]
+    assert (flagged.n_trials == 96).all() and (flagged.flagged_trials == 32).all()     # 2 of 6 classes
+    assert (flagged.auc > 0.95).all() and (flagged.level > 0.7).all()
+    code = main(["artifact-check", "--dataset", "sim", "--out-dir", cfg.out_dir,
+                 "--results-dir", str(tmp_path / "check")])
+    assert code == 0 and "mean over 2 sessions" in capsys.readouterr().out
+    assert (tmp_path / "check" / "sim_train.csv").exists()
     saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
     assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()
 

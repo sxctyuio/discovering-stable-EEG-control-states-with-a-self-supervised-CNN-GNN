@@ -288,7 +288,8 @@ def _spans(rows: list[dict], label: str) -> list[tuple[float, float]]:
 
 
 def _simulate(model: SubjectModel, state: SessionState, rows: list[dict],
-              duration: float, sfreq: float, rng, blink_task_ratio: float = 1.0, thin_rng=None) -> np.ndarray:
+              duration: float, sfreq: float, rng, blink_task_ratio: float = 1.0, thin_rng=None,
+              eye_leak_gain: float = 1.0) -> np.ndarray:
     """EEG and EOG for one run, in microvolts: (25, n_samples)."""
     n = int(round(duration * sfreq))
     n_eeg = len(EEG_NAMES)
@@ -324,7 +325,7 @@ def _simulate(model: SubjectModel, state: SessionState, rows: list[dict],
                 blink_pulses[i: i + pulse.size] = np.maximum(blink_pulses[i: i + pulse.size], pulse)
     blink = BLINK_UV * blink_pulses
     saccade = SACCADE_UV * _saccades(rng, n, sfreq) * _envelope(n, sfreq, _spans(rows, "eye_movements"), 0.05)
-    eeg += np.outer(model.w_blink, blink) + np.outer(model.w_saccade, saccade)
+    eeg += eye_leak_gain * (np.outer(model.w_blink, blink) + np.outer(model.w_saccade, saccade))
 
     jaw = _envelope(n, sfreq, _spans(rows, "jaw_clench"))
     if jaw.any():
@@ -354,7 +355,7 @@ def _task_plan(rng, trials_per_class: int, trial_no: int) -> tuple[list[dict], f
         rows.append(dict(onset_s=t, duration_s=FIXATION_S, kind="fixation", label="",
                          trial=trial_no, cue_s=np.nan, flag=0))
         rows.append(dict(onset_s=cue, duration_s=TASK_S, kind=kind, label=label,
-                         trial=trial_no, cue_s=cue, flag=0))
+                         trial=trial_no, cue_s=cue, flag=int(kind == "artifact")))
         rows.append(dict(onset_s=cue + TASK_S, duration_s=gap, kind="break", label="",
                          trial=trial_no, cue_s=np.nan, flag=0))
         t = cue + TASK_S + gap
@@ -383,7 +384,8 @@ def simulate_session(model: SubjectModel, session_idx: int, cfg) -> list[Recordi
     for run_idx, (rows, duration) in enumerate(plans):
         rng = np.random.default_rng([sim.seed, model.subject, session_idx, run_idx, 9004])
         thin_rng = np.random.default_rng([sim.seed, model.subject, session_idx, run_idx, 9005])
-        data = _simulate(model, state, rows, duration, sim.sfreq, rng, sim.blink_task_ratio, thin_rng)
+        data = _simulate(model, state, rows, duration, sim.sfreq, rng, sim.blink_task_ratio, thin_rng,
+                         sim.eye_leak_gain)
         raw = mne.io.RawArray(data * 1e-6, info.copy(), verbose="ERROR")
         raw.set_montage(montage_1005(), verbose="ERROR")
         recordings.append(Recording(

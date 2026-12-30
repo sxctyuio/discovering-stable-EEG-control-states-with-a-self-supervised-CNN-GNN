@@ -3,6 +3,7 @@ out_dir: data/processed
 download_dir: data/raw   # fetched raw files are kept here and reused
 seed: 0
 eog_regression: false    # true: subtract eye activity first; use a separate out_dir
+eog_regression_scale: 1.0  # below 1 leaves that share of eye activity in, to test the veto
 
 window:
   length_s: 2.0
@@ -42,4 +43,5 @@ sim:
   sfreq: 250.0
   snr_db: [-12.0, -6.0, 0.0]
   blink_task_ratio: 1.0  # below 1: blinks are held back during a task
+  eye_leak_gain: 1.0     # about 4 gives eye activity as strong as in BCI IV 2a
   seed: 0

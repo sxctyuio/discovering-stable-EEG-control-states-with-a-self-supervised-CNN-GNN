@@ -90,7 +90,12 @@ class DiscoveryConfig:
     # condition (task or off-task), unless it fills more than this share of
     # that condition, in which case there is too little left and rest is used.
     max_home_share: float = 0.8
-    eye_similarity: float = 0.7
+    eye_similarity: float = 0.7          # eye check on plain data (a similarity to the eye-movement run)
+    # Eye check on eye-cleaned data, where eye_sim is a different quantity (see
+    # veto_checks). Set from simulations with realistic eye leakage and half of it
+    # left in: states made of leftover eye activity scored 0.52-0.87, every other
+    # state 0.17 or less. This is the midpoint of that gap.
+    eye_explained: float = 0.35
     cue_enrichment: float = 2.0
     # Do the eye channels count in the "artifact" check?
     # "auto": yes, unless the data went through eye removal. "on" / "off" force it.
@@ -459,12 +464,13 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
                   separated is marked "diffuse": windows that are unusual without
                   being unusual in the same way.
     3 eye         its band-power pattern against rest is what eye activity would
-                  produce (eye_sim > eye_similarity).
-                  Plain data: similarity to the eye-movement run's pattern.
+                  produce.
+                  Plain data: similarity to the eye-movement run's pattern
+                  (eye_sim > eye_similarity).
                   Eye-cleaned data: the share of the pattern that the difference in
                   subtracted eye activity between the state and rest could account
-                  for, if some of it had been left behind (as a correlation, so the
-                  same threshold applies). Near 0 when the state and rest had the
+                  for, if as much again had been left behind (as a correlation;
+                  eye_sim > eye_explained). Near 0 when the state and rest had the
                   same eye activity, or when the difference points the other way.
                   eye_run_sim keeps the plain-data number for comparison.
     4 spectrum    its largest difference from rest is above 30 Hz, not in 4-30 Hz
@@ -534,7 +540,7 @@ def veto_checks(s: Session, assign: np.ndarray, z: np.ndarray, cluster: int, cfg
         reasons.append("diffuse")            # not a coherent state: no direction away from rest
     elif out["auc_clean"] < cfg.veto_auc:
         reasons.append("cleaning")
-    if out["eye_sim"] > cfg.eye_similarity:
+    if out["eye_sim"] > (cfg.eye_similarity if s.leak_power is None else cfg.eye_explained):
         reasons.append("eye")
     if out["hf_ratio"] > 1.0:
         reasons.append("spectrum")
@@ -661,6 +667,53 @@ def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> 
         only = np.where(np.isin(a1, list(keep)), a1, REST)
         summary["ari_s1_candidates"] = adjusted_rand_score(tags[s1.task], only[s1.task])
     return clusters, summary
+
+
+def flagged_trials(store: WindowStore, subject: str, seed: int = 0) -> list[dict]:
+    """How well the artifact features find the trials the dataset itself marks as
+    contaminated (the `flag` column). One row per session.
+
+    This scores the features against a judgement made independently of them:
+    in BCI IV 2a an expert marked trials by eye; in the simulation the cued
+    artifact trials are marked. AUCs are cross-validated with whole trials held
+    out. `level` is the one-sided score the veto uses (see artifact_level).
+    """
+    first, later = sessions_of(store, subject)
+    rows = []
+    for session in [first] + list(later):
+        s = load_session(store, subject, session)
+        if s.artifacts is None:
+            continue
+        w = s.windows
+        flagged = (w["flag"] > 0).to_numpy()
+        trials = w["trial"].to_numpy()
+        row = dict(subject=subject, session=session, n_trials=int(len(np.unique(trials[s.task]))),
+                   flagged_trials=int(len(np.unique(trials[s.task & flagged]))), n_windows=int(s.task.sum()),
+                   auc=np.nan, auc_eye=np.nan, auc_other=np.nan, level=np.nan, feature="")
+        idx = np.flatnonzero(s.task)
+        y, groups, eye = flagged[idx].astype(int), trials[idx], s.eye_columns
+        row["auc"] = cv_auc(s.artifacts[idx], y, groups, seed)
+        if eye.any():
+            row["auc_eye"] = cv_auc(s.artifacts[idx][:, eye], y, groups, seed)
+            row["auc_other"] = cv_auc(s.artifacts[idx][:, ~eye], y, groups, seed)
+        row["level"], row["feature"] = artifact_level(s.artifacts, list(s.artifact_names),
+                                                      s.task & flagged, s.task & ~flagged)
+        rows.append(row)
+    return rows
+
+
+def run_flagged_trials(out_dir: str, dataset: str, role: str = "train", subjects: list[str] | None = None,
+                       results_dir: str = "results/artifact_check", seed: int = 0) -> pd.DataFrame:
+    store = WindowStore(out_dir, dataset)
+    explicit = bool(subjects)
+    subjects = subjects or subjects_with_role(store, role)
+    if not subjects:
+        raise ValueError(f"no '{role}' subjects in {dataset}; has prep been run?")
+    table = pd.DataFrame([row for subject in subjects for row in flagged_trials(store, subject, seed)])
+    path = Path(results_dir)
+    path.mkdir(parents=True, exist_ok=True)
+    table.to_csv(path / f"{dataset}_{'subset' if explicit else role}.csv", index=False)
+    return table
 
 
 def run_discovery(out_dir: str, dataset: str, role: str = "train", subjects: list[str] | None = None,

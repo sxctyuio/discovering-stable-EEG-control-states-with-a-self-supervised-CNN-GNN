@@ -84,7 +84,7 @@ def _wide_copy(raw: mne.io.BaseRaw, line_freq: float, cfg: Config,
     return np.vstack([eeg, eog]), before
 
 
-def _eog_report(fit: EogFit, eeg_names: list[str], ss_before: np.ndarray, ss_after: np.ndarray,
+def _eog_report(fit: EogFit, scale: float, eeg_names: list[str], ss_before: np.ndarray, ss_after: np.ndarray,
                 corr_before: list[np.ndarray], corr_after: list[np.ndarray]) -> dict:
     """What the eye removal did, for meta.json. The per-channel numbers are over
     the trial runs, which the fit never saw."""
@@ -92,7 +92,8 @@ def _eog_report(fit: EogFit, eeg_names: list[str], ss_before: np.ndarray, ss_aft
     report = dict(
         fit_runs=fit.runs, fit_seconds=round(fit.seconds, 1), fit_on=fit.source,
         fit_band_hz=list(FIT_BAND),
-        coef=fit.coef.round(5).tolist(),
+        coef=(fit.coef * scale).round(5).tolist(),     # as applied
+        scale=float(scale),
         explained_fit=fit.explained.round(4).tolist(),
         # share of each channel's encoder-band variance that was eye activity
         removed_enc=removed.round(4).tolist(),
@@ -148,7 +149,7 @@ def preprocess_session(recordings: list[Recording], cfg: Config) -> pd.DataFrame
     elif cfg.eog_regression:
         log.warning("%s sub-%s ses-%s: no eye channels, so no eye removal",
                     first.dataset, first.subject, first.session)
-    coef = None if fit is None else fit.coef
+    coef = None if fit is None else fit.coef * cfg.eog_regression_scale
     ss_before, ss_after = np.zeros(len(eeg_names)), np.zeros(len(eeg_names))
     corr_before, corr_after = [], []
 
@@ -201,7 +202,8 @@ def preprocess_session(recordings: list[Recording], cfg: Config) -> pd.DataFrame
 
     eog_report = None
     if fit is not None:
-        eog_report = _eog_report(fit, eeg_names, ss_before, ss_after, corr_before, corr_after)
+        eog_report = _eog_report(fit, cfg.eog_regression_scale, eeg_names, ss_before, ss_after,
+                                 corr_before, corr_after)
         top = eog_report["removed_enc_max"]
         log.info("%s sub-%s ses-%s eye removal: fitted on run %s (%.0f s); took %.0f %% of the %g-%g Hz "
                  "variance at %s, %.1f %% at the median channel",

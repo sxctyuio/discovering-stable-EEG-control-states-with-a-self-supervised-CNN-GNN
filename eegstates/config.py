@@ -73,6 +73,10 @@ class SimCfg:
     # the task. Below 1, the simulated subject holds blinks back during the task
     # and blinks just after it, as people told "try not to blink" do.
     blink_task_ratio: float = 1.0
+    # How strongly blinks and saccades reach the EEG, as a multiple of the
+    # default. At 1 eye activity is 1-3 % of the 4-40 Hz variance at Fz; BCI IV 2a
+    # has 13-37 %, which takes about 4.
+    eye_leak_gain: float = 1.0
     seed: int = 0
 
 
@@ -97,6 +101,9 @@ class Config:
     # Subtract eye activity from the EEG before anything else (see eog.py).
     # Give the result its own out_dir: it is a second copy of the dataset.
     eog_regression: bool = False
+    # For testing the veto: subtract only this fraction of the fitted eye
+    # activity, so a known share of it is left in the EEG.
+    eog_regression_scale: float = 1.0
     window: WindowCfg = field(default_factory=WindowCfg)
     encoder_copy: EncoderCopyCfg = field(default_factory=EncoderCopyCfg)
     wide_copy: WideCopyCfg = field(default_factory=WideCopyCfg)

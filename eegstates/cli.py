@@ -8,6 +8,7 @@
     python -m eegstates baseline --dataset bnci2a --method eegnet
     python -m eegstates discover --dataset bnci2a
     python -m eegstates prep --dataset bnci2a --eog-regression --out-dir data/processed_clean
+    python -m eegstates artifact-check --dataset bnci2a
 """
 
 from __future__ import annotations
@@ -164,10 +165,16 @@ def discover(args, cfg: Config) -> int:
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     clusters, table = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
                                     results_dir=args.results_dir, cfg=dcfg)
-    mean = table.drop(columns=["eye_cleaned"]).mean(numeric_only=True).to_dict()
-    mean.update(subject="mean")
-    table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
-    counts = ["k", "n_states", "n_candidates"]
+    # Last row: counts are totals, everything else a mean.
+    last = table.drop(columns=["eye_cleaned"]).mean(numeric_only=True).to_dict()
+    counts = ["n_states", "n_candidates"]
+    last.update({c: table[c].sum() for c in counts}, subject="all", k=table["k"].iloc[0])
+    for col in ("artifact_vetoed", "task_kept"):
+        if col in table:
+            parts = [list(map(int, v.split("/"))) for v in table[col].dropna()]
+            last[col] = f"{sum(p[0] for p in parts)}/{sum(p[1] for p in parts)}"
+    table = pd.concat([table, pd.DataFrame([last])], ignore_index=True)
+    counts.append("k")
     table[counts] = table[counts].round().astype("Int64")
     with pd.option_context("display.width", 250, "display.max_columns", 40,
                            "display.float_format", "{:.2f}".format):
@@ -179,10 +186,36 @@ def discover(args, cfg: Config) -> int:
     return 0
 
 
+def artifact_check(args, cfg: Config) -> int:
+    try:
+        from .discovery import run_flagged_trials
+    except ImportError as err:
+        print(f"{err}\nThis needs scikit-learn. Install it with:  pip install -e '.[baselines]'")
+        return 1
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
+    table = run_flagged_trials(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                               results_dir=args.results_dir, seed=args.seed)
+    if table.empty:
+        print("No wide-band copy for this dataset, so there are no artifact features to check.")
+        return 1
+    print("\nartifact features against the trials the dataset marks as contaminated")
+    with pd.option_context("display.width", 200, "display.float_format", "{:.2f}".format):
+        print(table.fillna("").to_string(index=False))
+    scored = table.dropna(subset=["auc"])
+    if scored.empty:
+        print("\nNo session has enough marked trials (20 windows of each kind) to score.")
+    else:
+        print(f"\nmean over {len(scored)} sessions: auc {scored['auc'].mean():.2f}, "
+              f"eye channels alone {scored['auc_eye'].mean():.2f}, the rest alone {scored['auc_other'].mean():.2f}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline", "discover"):
+    for name in ("prep", "summary", "baseline", "discover", "artifact-check"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -204,6 +237,11 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--device", default="auto", help="eegnet only: auto, cpu, mps, cuda")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/baselines")
+        if name == "artifact-check":
+            p.add_argument("--role", default="train", choices=["train", "test", "all"])
+            p.add_argument("--subjects", type=int, nargs="+", default=None)
+            p.add_argument("--seed", type=int, default=0)
+            p.add_argument("--results-dir", default="results/artifact_check")
         if name == "discover":
             p.add_argument("--role", default="train", choices=["train", "test", "all"],
                            help="which subjects to run; held-out ones only with 'test' or 'all'")
@@ -239,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
         return baseline(args, cfg)
     if args.command == "discover":
         return discover(args, cfg)
+    if args.command == "artifact-check":
+        return artifact_check(args, cfg)
     return summary(args.dataset, cfg)
 
 

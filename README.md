@@ -209,7 +209,7 @@ The veto column lists which checks fired:
 | `artifact` | Its windows show more eye, muscle or movement activity than the other windows of the same condition (level above 0.7) | `art_level`, `art_feature`, `art_ref` |
 | `cleaning` | The state stops separating from rest once everything the artifact features explain is removed from the embedding (AUC below 0.7). Always includes the eye channels | `auc_clean` |
 | `diffuse` | It never separated from rest in the first place | (saved as `auc_emb`) |
-| `eye` | Its band-power pattern against rest is what eye activity would produce (above 0.7) | `eye_sim` |
+| `eye` | Its band-power pattern against rest is what eye activity would produce (above 0.7 on plain data, 0.35 on eye-cleaned data) | `eye_sim` |
 | `spectrum` | Its largest difference from rest is above 30 Hz, not within 4-30 Hz | `hf_ratio` |
 | `cue` | It lives in the windows right after cues (more than twice the base rate) | `cue_enrich` |
 
@@ -232,6 +232,9 @@ choices in it matter:
 `auc_art_rest` (saved, not printed) is the earlier number: how well a
 classifier on the same features tells the state from rest.
 
+On the simulated data the level stays at 0.65 or below for every planted
+cortical state and at 0.85 or above for every artifact state.
+
 **The eye check** depends on the data. On plain data `eye_sim` is the
 similarity of the state's pattern to the eye-movement run's. On eye-cleaned
 data the eye-movement run is no use as a template (what is left in it after
@@ -241,7 +244,11 @@ rebuilt exactly from the coefficients and the eye channels. `eye_sim` is then
 the share of the state's pattern that the difference in subtracted eye
 activity between the state and rest could account for, had some been left
 behind. It is near 0 when the state and rest had the same eye activity, when
-the difference is too small to matter, or when it points the other way.
+the difference is too small to matter, or when it points the other way. This
+number has its own threshold, 0.35: in simulations with half the eye activity
+left in, states made of it scored 0.52-0.87 and every other state 0.17 or
+less. It is the weakest check: with three quarters left in it catches 7 of 12
+such states, and the artifact check (through slow power) catches the rest.
 `eye_run_sim` keeps the plain-data number for comparison.
 
 `auc_eye_rest` is how well the eye channels alone tell the state from rest. It
@@ -288,6 +295,47 @@ On the simulated data (six subjects, default settings):
   ones still missed: found at 0 dB in one subject, too fragmented to count.
 - Agreement with the planted classes: 0.75 and 0.48 at 0 dB, 0.14-0.29 below
   that. The k-means baseline gets 0.72, 0.28-0.52 and 0.12-0.22.
+
+## How accurate is the veto?
+
+Two ways to find out, neither needing class labels.
+
+**On simulated data, where the truth is known.** The simulator has three
+settings that make its eyes as troublesome as real ones:
+
+```yaml
+eog_regression_scale: 0.5   # with eog_regression: leave half the eye activity in
+sim:
+  eye_leak_gain: 4.0        # eye activity is 13-23 % of the 4-40 Hz variance at Fz, as in BCI IV 2a
+  blink_task_ratio: 0.1     # blinks held back during tasks
+```
+
+`discover` prints, in its last row, how many states that turned out to be
+artifacts were vetoed and how many that turned out to be planted cortical
+states were kept. Over nine simulated datasets (default and strong eye
+leakage, blinks held back or not, plain, eye-cleaned, half-cleaned and
+quarter-cleaned), six subjects each:
+
+| | Result |
+| --- | --- |
+| Artifact states vetoed (jaw clench, eye movements, and the windows at their edges) | 153 of 153 |
+| Planted cortical states kept | 66 of 66 |
+| Candidates that are planted cortical states | 42 of 42 |
+
+**On real data, against the dataset's own marks.**
+
+```bash
+python -m eegstates artifact-check --dataset bnci2a
+```
+
+BCI IV 2a comes with a mark on every trial an expert judged contaminated.
+`artifact-check` asks how well the artifact features find those trials: a
+cross-validated AUC with whole trials held out, for all features (`auc`), the
+eye channels alone (`auc_eye`) and the rest alone (`auc_other`). `level` and
+`feature` are the one-sided score the veto uses. This scores the features, not
+the state-level veto, and the marks are one person's judgement by eye, so it
+is a sanity check and not a ceiling. On the simulated data, where the cued
+artifact trials are marked, `auc` is 1.00.
 
 ## Eye removal
 
@@ -361,10 +409,8 @@ subject was told to do.
   with the veto that compared states with rest (it vetoed every state; the
   class agreement of the baseline and the task-versus-rest separation both
   survived eye removal).
-- Not tested: the within-condition artifact check and the eye check for
-  cleaned data on real data. The simulation has no state that eye activity
-  causes (it is only 1-3 % of the 4-40 Hz variance at the worst electrode
-  there), so that eye check is tested on constructed numbers only;
+- Not tested: the veto against known truth on real recordings (states planted
+  into real data); `artifact-check` on real data;
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works
   with `curl`). PhysioNet subject 88 is recorded at 128 Hz and is resampled
   like the rest; add it to `datasets.eegmmi.exclude_subjects` to drop it.

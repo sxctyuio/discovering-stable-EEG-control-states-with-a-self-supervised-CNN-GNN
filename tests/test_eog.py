@@ -100,6 +100,30 @@ def test_pipeline_with_eye_removal(cfg, tmp_path):
     assert not discovery.eye_counts(s_plain, discovery.DiscoveryConfig(eye_veto="off"))
 
 
+def test_eye_leak_can_be_made_stronger_and_cleaning_left_incomplete(cfg, tmp_path):
+    def session(gain):
+        c = copy.deepcopy(cfg)
+        c.sim.eye_leak_gain = gain
+        return sim.simulate_session(sim.build_subject(1, c), 0, c)[1]        # the eye-movement run
+
+    weak, strong = session(1.0).raw.get_data() * 1e6, session(4.0).raw.get_data() * 1e6
+    assert np.corrcoef(weak[22:].ravel(), strong[22:].ravel())[0, 1] > 0.99        # the eyes do the same thing
+    fc3 = EEG_NAMES.index("FC3")
+    assert strong[fc3].std() > 1.5 * weak[fc3].std()                         # more of it reaches the EEG
+
+    full, half = copy.deepcopy(cfg), copy.deepcopy(cfg)
+    for c, name, scale in ((full, "full", 1.0), (half, "half", 0.5)):
+        c.eog_regression, c.eog_regression_scale = True, scale
+        c.sim.eye_leak_gain, c.out_dir = 4.0, str(tmp_path / name)
+        assert prep("sim", c, subjects=[1]) == 0
+    r_full = json.loads((session_dir(full.out_dir, "sim", "001", "1") / "meta.json").read_text())["eog_regression"]
+    r_half = json.loads((session_dir(half.out_dir, "sim", "001", "1") / "meta.json").read_text())["eog_regression"]
+    assert r_full["scale"] == 1.0 and r_half["scale"] == 0.5
+    assert np.allclose(np.array(r_half["coef"]), 0.5 * np.array(r_full["coef"]), atol=2e-5)
+    # half-cleaned data still follows the eye channels; fully cleaned data does not
+    assert r_half["corr_after"][fc3] > 1.5 * r_full["corr_after"][fc3]
+
+
 def test_blinks_can_be_held_back_during_the_task(cfg):
     def blink_level(ratio):
         c = copy.deepcopy(cfg)
