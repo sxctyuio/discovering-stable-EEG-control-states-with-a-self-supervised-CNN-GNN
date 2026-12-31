@@ -193,7 +193,7 @@ def discover(args, cfg: Config) -> int:
             print("\nstates (fitted on the first session; s2_* are the second session)")
             print(clusters[[c for c in CLUSTER_COLUMNS if c in clusters.columns]].to_string(index=False))
         print("\nper subject")
-        print(table.fillna("").to_string(index=False))
+        print(table.to_string(index=False, na_rep=""))
     from .plant import planted_summary, planted_verdict
     prepared = Path(cfg.out_dir) / args.dataset / "config.json"
     how = json.loads(prepared.read_text()) if prepared.exists() else {}
@@ -204,7 +204,7 @@ def discover(args, cfg: Config) -> int:
         planted.to_csv(Path(args.results_dir) / "planted.csv", index=False)
         print("\nplanted states, counted in windows (a brain state should be kept, an artifact vetoed)")
         with pd.option_context("display.width", 200, "display.float_format", "{:.2f}".format):
-            print(planted.fillna("").to_string(index=False))
+            print(planted.to_string(index=False, na_rep=""))
         v = planted_verdict(fates, eye_removed)
         for truth, want in (("artifact", "vetoed"), ("brain", "kept")):
             d = v[truth]
@@ -241,7 +241,7 @@ def artifact_check(args, cfg: Config) -> int:
     print("\nartifact features against the trials the dataset marks as contaminated")
     print("(auc, level: windows inside the task period; *_trial: the worst window anywhere in the trial)")
     with pd.option_context("display.width", 220, "display.float_format", "{:.2f}".format):
-        print(table[shown].fillna("").to_string(index=False))
+        print(table[shown].to_string(index=False, na_rep=""))
     print(f"\nmean over sessions: per window auc {table['auc'].mean():.2f}, level {table['level'].mean():.2f}; "
           f"per trial auc {table['auc_trial'].mean():.2f}, level {table['level_trial'].mean():.2f} "
           f"(eye channels alone {table['auc_trial_eye'].mean():.2f}, the rest alone "
@@ -266,9 +266,9 @@ def parity(args, cfg: Config) -> int:
     measures = [c for c in ("n_states", "ari_s1", "ari_s2", "ami_s1", "ami_s2") if c in table]
     print("\nclass agreement, from the baseline to discovery one step at a time (mean over subjects)")
     with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
-        print(table.groupby("step")[measures].mean().loc[STEPS].fillna("").to_string())
+        print(table.groupby("step")[measures].mean().loc[STEPS].to_string(na_rep=""))
         print("\nfirst-session ARI per subject")
-        print(table.pivot(index="step", columns="subject", values="ari_s1").loc[STEPS].fillna("").to_string())
+        print(table.pivot(index="step", columns="subject", values="ari_s1").loc[STEPS].to_string(na_rep=""))
     counts = clusters.groupby("subject")[["rest_calibration", "rest_between", "task"]].first()
     print("\nwindows per subject, first session: rest in the calibration runs, rest between trials, task")
     print(counts.to_string())
@@ -277,7 +277,7 @@ def parity(args, cfg: Config) -> int:
           "(ratio: how common in that kind of rest; 1 = as common as anywhere)")
     with pd.option_context("display.width", 220, "display.float_format", "{:.2f}".format):
         print(shown[["subject", "cluster", "n_task", "task_share", "top_class", "purity", "rest_ratio",
-                     "ratio_calibration", "ratio_between", "state"]].fillna("").to_string(index=False))
+                     "ratio_calibration", "ratio_between", "state"]].to_string(index=False, na_rep=""))
     return 0
 
 
