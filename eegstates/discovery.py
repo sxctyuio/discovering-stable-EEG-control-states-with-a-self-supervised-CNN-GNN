@@ -100,6 +100,9 @@ class DiscoveryConfig:
     # Do the eye channels count in the "artifact" check?
     # "auto": yes, unless the data went through eye removal. "on" / "off" force it.
     eye_veto: str = "auto"
+    # What "rest" the features are measured from: the whole session's, or each
+    # run's own (see recentred_tangent).
+    recentre: str = "session"
     seed: int = 0
 
 
@@ -162,7 +165,37 @@ class Session:
         return ids, clear
 
 
-def load_session(store: WindowStore, subject: str, session: str, chunk: int = 1000) -> Session:
+def recentred_tangent(cov: np.ndarray, rest: np.ndarray, runs: np.ndarray, recentre: str = "session",
+                      min_rest: int = 30) -> np.ndarray:
+    """Tangent-space vectors of the windows, measured from rest.
+
+    "session": one reference for the session, the mean covariance of its rest
+               windows.
+    "run":     one per run, the mean covariance of that run's own rest windows.
+               Over a 45-minute session the signal drifts (electrode gel dries,
+               the subject tires), and clusters then follow the clock as much
+               as the brain. A reference from the same few minutes takes that
+               out. A run with fewer than `min_rest` rest windows uses the
+               session's reference.
+    Only the rest/task flags are used, never a class label.
+    """
+    if recentre not in ("session", "run"):
+        raise ValueError("recentre must be 'session' or 'run'")
+    whole = cov[rest].mean(axis=0)
+    if recentre == "session":
+        return tangent_space(cov, reference=whole)[0]
+    out = None
+    for run in pd.unique(runs):
+        mine = runs == run
+        own = mine & rest
+        t = tangent_space(cov[mine], reference=cov[own].mean(axis=0) if own.sum() >= min_rest else whole)[0]
+        out = np.empty((len(cov), t.shape[1])) if out is None else out
+        out[mine] = t
+    return out
+
+
+def load_session(store: WindowStore, subject: str, session: str, chunk: int = 1000,
+                 recentre: str = "session") -> Session:
     sel = store.select(f"subject == '{subject}' and session == '{session}'")
     if len(sel) == 0:
         raise ValueError(f"no windows for subject {subject} session {session}")
@@ -176,7 +209,7 @@ def load_session(store: WindowStore, subject: str, session: str, chunk: int = 10
     rest = (w["task_free"] & (w["label"] != "eyes_closed")).to_numpy()
     if rest.sum() < 50:
         raise ValueError(f"subject {subject} session {session}: only {rest.sum()} rest windows")
-    tangent, _ = tangent_space(cov, reference=cov[rest].mean(axis=0))
+    tangent = recentred_tangent(cov, rest, w["run"].astype(str).to_numpy(), recentre)
 
     art, high, art_names, leak = None, None, (), None
     if meta["wide_channels"]:
@@ -572,11 +605,11 @@ def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> 
     summary["fates"] is scoring only: for each label, where its task windows
     of the first session ended up (see window_fates)."""
     first, later = sessions_of(store, subject)
-    s1 = load_session(store, subject, first)
+    s1 = load_session(store, subject, first, recentre=cfg.recentre)
     model = fit_model(s1, cfg)
     r1 = model.apply(s1)
     a1, ep1 = r1.assign, episodes(s1, r1.assign)
-    s2 = load_session(store, subject, later[0]) if later else None
+    s2 = load_session(store, subject, later[0], recentre=cfg.recentre) if later else None
     r2 = ep2 = None
     if s2 is not None:
         r2 = model.apply(s2, refit_rest=True)

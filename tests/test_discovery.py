@@ -94,6 +94,30 @@ def test_rest_ratio():
     assert np.allclose(discovery.rest_ratios(s, raw, 3), [2.0, 2 / 3, 0.0])
 
 
+def test_recentring_per_run_removes_a_drift_between_runs():
+    rng = np.random.default_rng(0)
+    n, ch = 300, 4
+    x = rng.standard_normal((2 * n, ch, 200))
+    x[n:] *= np.array([1.0, 1.6, 0.7, 1.2])[None, :, None]        # the second run: every channel's gain has moved
+    cov = np.einsum("nct,ndt->ncd", x, x) / 200
+    runs = np.array(["01"] * n + ["02"] * n)
+    rest = np.tile(np.arange(n) % 2 == 0, 2)
+
+    def gap(tangent):                                             # how far apart the two runs sit
+        return np.linalg.norm(tangent[:n].mean(axis=0) - tangent[n:].mean(axis=0))
+
+    whole = discovery.recentred_tangent(cov, rest, runs, "session")
+    per_run = discovery.recentred_tangent(cov, rest, runs, "run")
+    assert whole.shape == per_run.shape == (2 * n, ch * (ch + 1) // 2)
+    assert gap(whole) > 0.5 and gap(per_run) < 0.1 * gap(whole)
+    # a run with too little rest of its own falls back to the session's reference
+    few = rest & ~((runs == "02") & (np.arange(2 * n) > n + 20))
+    assert np.allclose(discovery.recentred_tangent(cov, few, runs, "run")[n:],
+                       discovery.recentred_tangent(cov, few, runs, "session")[n:])
+    with pytest.raises(ValueError):
+        discovery.recentred_tangent(cov, rest, runs, "trial")
+
+
 def test_artifact_level_is_one_sided():
     rng = np.random.default_rng(0)
     f = rng.standard_normal((600, 3))

@@ -82,8 +82,8 @@ def ladder_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | None
     """(one row per step, one row per cluster)."""
     cfg = cfg or DiscoveryConfig()
     first, later = sessions_of(store, subject)
-    s1 = load_session(store, subject, first)
-    s2 = load_session(store, subject, later[0]) if later else None
+    s1 = load_session(store, subject, first, recentre=cfg.recentre)
+    s2 = load_session(store, subject, later[0], recentre=cfg.recentre) if later else None
     y1 = _tags(s1.windows)[s1.task]
     y2 = _tags(s2.windows)[s2.task] if s2 is not None else None
     k_true = len(set(y1))

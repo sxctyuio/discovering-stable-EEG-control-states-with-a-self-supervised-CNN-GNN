@@ -470,6 +470,19 @@ Agreement is adjusted mutual information (0 = none). A second table gives
 `after` and `before` by how long after the task the window starts. On the
 simulated data, where nothing lingers, `after` and `before` are both 0.02.
 
+On BCI IV 2a (six training subjects, eye-cleaned): `after` is 0.04 against a
+chance level of 0.01 and a `task` value of 0.17, and most of it is one
+subject, so little lingers. `drift_task` is 0.11 on average and 0.13-0.26 in
+three subjects, as large as their class agreement: there, clusters follow the
+clock as much as the class.
+
+`--recentre run` (on `discover`, `parity` and `rest-check`) is the answer to
+drift: the features are measured from each run's own rest windows instead of
+the whole session's, so a slow change between runs drops out. It is off by
+default. On the simulated data, which has no drift within a session, it
+changes little up to discovery's clusters and costs some agreement at the
+last step (0.49 to 0.36 on two subjects).
+
 ## Eye removal
 
 ```bash
