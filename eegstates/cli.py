@@ -281,10 +281,36 @@ def parity(args, cfg: Config) -> int:
     return 0
 
 
+def rest_check(args, cfg: Config) -> int:
+    try:
+        from .restcheck import run_rest_check
+    except ImportError as err:
+        print(f"{err}\nThis needs scikit-learn. Install it with:  pip install -e '.[baselines]'")
+        return 1
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
+    by_delay, table = run_rest_check(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
+                                     results_dir=args.results_dir)
+    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
+        print("\nper subject (agreement between a window's cluster and ...; 0 = none)")
+        print("  task: its own class, for task windows   after / before: the class of the trial before / after,")
+        print("  for rest windows between trials   drift: the run it is in")
+        mean = table.mean(numeric_only=True).to_dict()
+        mean["subject"] = "mean"
+        print(pd.concat([table, pd.DataFrame([mean])], ignore_index=True).to_string(index=False, na_rep=""))
+        timed = by_delay.dropna(subset=["delay_s"])
+        print("\nrest windows between trials, by seconds from the end of the task to the start of the window")
+        print("(mean over subjects; `before` is the chance level)")
+        print(timed.groupby("delay_s").agg(n=("n", "sum"), after=("after", "mean"), before=("before", "mean"))
+              .to_string(na_rep=""))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity"):
+    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity", "rest-check"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -310,10 +336,10 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--device", default="auto", help="eegnet only: auto, cpu, mps, cuda")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/baselines")
-        if name == "parity":
+        if name in ("parity", "rest-check"):
             p.add_argument("--role", default="train", choices=["train", "test", "all"])
             p.add_argument("--subjects", type=int, nargs="+", default=None)
-            p.add_argument("--results-dir", default="results/parity")
+            p.add_argument("--results-dir", default="results/parity" if name == "parity" else "results/rest_check")
         if name == "artifact-check":
             p.add_argument("--role", default="train", choices=["train", "test", "all"])
             p.add_argument("--subjects", type=int, nargs="+", default=None)
@@ -362,6 +388,8 @@ def main(argv: list[str] | None = None) -> int:
         return artifact_check(args, cfg)
     if args.command == "parity":
         return parity(args, cfg)
+    if args.command == "rest-check":
+        return rest_check(args, cfg)
     return summary(args.dataset, cfg)
 
 

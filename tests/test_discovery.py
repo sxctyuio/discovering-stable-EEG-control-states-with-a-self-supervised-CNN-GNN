@@ -254,6 +254,15 @@ def test_discovery_keeps_planted_states_and_vetoes_planted_artifacts(sim_data, t
     assert abs(ladder.loc["7 states only", "ari_s1"] - summary["ari_s1"]) < 1e-9
     code = main(["parity", "--dataset", "sim", "--out-dir", cfg.out_dir, "--results-dir", str(tmp_path / "par")])
     assert code == 0 and "7 states only" in capsys.readouterr().out
+
+    # is the time between trials really rest? Nothing lingers in the simulation.
+    from eegstates import restcheck
+    by_delay, row = restcheck.rest_check_subject(store, "001")
+    assert row["task"] > 0.2 and abs(row["after"]) < 0.1 and abs(row["before"]) < 0.1
+    assert abs(row["drift_task"]) < 0.1 and row["n_rest_between"] > 100
+    assert by_delay["delay_s"].dropna().between(0.0, 3.0).all()
+    code = main(["rest-check", "--dataset", "sim", "--out-dir", cfg.out_dir, "--results-dir", str(tmp_path / "rc")])
+    assert code == 0 and "chance level" in capsys.readouterr().out
     saved = pd.read_csv(tmp_path / "res" / "sim_train_clusters.csv", dtype={"subject": str})
     assert set(saved.subject) == {"001"} and (tmp_path / "res" / "sim_train_config.json").exists()
 

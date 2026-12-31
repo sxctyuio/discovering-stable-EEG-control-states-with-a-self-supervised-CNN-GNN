@@ -448,6 +448,28 @@ classes; "baseline, 12 clusters" shows what the cluster count alone costs.
 This is a measurement that uses the class labels. It changes nothing in
 discovery. On the simulated data the drop is at step 7 (0.46 to 0.32).
 
+## Is the time between trials really rest?
+
+```bash
+python -m eegstates rest-check --dataset bnci2a --out-dir data/processed_clean
+```
+
+Discovery calls a cluster a state when it is rare in rest, and in a cued
+recording most rest is the few seconds between one task and the next.
+`rest-check` measures two things that could make that a poor stand-in for
+rest, on discovery's own clusters. It uses the class labels, for scoring only.
+
+| Column | Agreement between a window's cluster and ... | Read it as |
+| --- | --- | --- |
+| `task` | Its own class, for task windows | The most there is to linger |
+| `after` | The class of the trial just before, for rest windows between trials | Lingering, if above `before` |
+| `before` | The class of the trial that comes next | The chance level: classes come in random order |
+| `drift_task`, `drift_rest` | The run the window is in | Drift over the session, if above 0 |
+
+Agreement is adjusted mutual information (0 = none). A second table gives
+`after` and `before` by how long after the task the window starts. On the
+simulated data, where nothing lingers, `after` and `before` are both 0.02.
+
 ## Eye removal
 
 ```bash
