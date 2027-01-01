@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-baselines = ["scikit-learn", "torch"]   # torch only for the EEGNet baseline
+baselines = ["scikit-learn", "torch"]   # torch for the EEGNet baseline and the encoder
 dev = ["pytest", "scikit-learn"]
 
 [tool.setuptools.packages.find]

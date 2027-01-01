@@ -410,6 +410,41 @@ planted, so no more often than an ordinary trial lands there. About a quarter
 of the planted brain windows landed in no state at all, which is discovery
 missing them, not the veto rejecting them.
 
+## The encoder (Phase 2)
+
+```bash
+python -m eegstates encoder --dataset bnci2a --out-dir data/processed_clean
+```
+
+`eegstates/encoder.py` is the network the project is named for. It turns one
+2 s window into one 128-number embedding:
+
+| Stage | What it does |
+| --- | --- |
+| Per-electrode CNN | Four 1D convolutions over time, the same weights for every electrode, never across electrodes. 320 samples become 20 steps of 64 features per electrode |
+| Graph layers | Each electrode is a node. Twice over, at every time step, a node adds in its neighbours' features |
+| GRU | Runs over the 20 steps, per node |
+| Attention over nodes | Weighs the electrodes and sums them into the embedding |
+
+Electrodes stay separate until the graph layers, and the electrode layout
+enters as a matrix (`distance_adjacency`: a Gaussian of scalp distance, scaled
+to the cap's own spacing), not as a layer shape. So one set of weights runs
+on any cap, and can be trained on the 64 electrodes of PhysioNet and used on
+the 22 of BCI IV 2a.
+
+For the ablations behind Gate A: `variant="cnn_only"` drops the graph layers,
+`variant="gnn_only"` replaces the CNN with band power per electrode, and
+`edges="correlation"` rebuilds the graph for each window from how alike the
+electrodes' features are.
+
+The `encoder` command builds all of these for a prepared dataset and pushes
+real windows through them: electrode neighbours, parameter counts (86,209 for
+the full model), embedding shape, and speed on your machine. The weights are
+untrained; training is Phase 3. The tests check what the design promises: the
+CNN never mixes electrodes, a change at one electrode reaches its neighbours
+through the graph and no one else, and reordering the electrodes changes
+nothing.
+
 ## Where discovery loses the classes
 
 ```bash
@@ -567,7 +602,9 @@ subject was told to do.
   survive eye removal; two candidates on the eye-cleaned data, one a beta
   state over C3 during imagery, one eyes-closed alpha); `artifact-check` per
   window on the same subjects (mean AUC 0.68).
-- Not tested: planting on real recordings (it runs through the 2a loader on
+- Not tested: the encoder on the 64-electrode PhysioNet layout with real
+  files (its electrode names are looked up in any letter case, but only the
+  22-electrode layout was run); planting on real recordings (it runs through the 2a loader on
   made-up files in the real format; its results above are on simulated
   recordings);
   `WindowStore.as_torch()`; the built-in 2a download (the mirror itself works

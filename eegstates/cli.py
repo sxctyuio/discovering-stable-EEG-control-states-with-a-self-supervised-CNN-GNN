@@ -309,10 +309,52 @@ def rest_check(args, cfg: Config) -> int:
     return 0
 
 
+def encoder_check(args, cfg: Config) -> int:
+    """Build the encoder for a prepared dataset and push real windows through it."""
+    try:
+        import torch
+
+        from .eegnet import pick_device
+        from .encoder import Encoder, count_parameters, distance_adjacency
+    except ImportError as err:
+        print(f"{err}\nThis needs PyTorch. Install it with:  pip install -e '.[baselines]'")
+        return 1
+    from .store import WindowStore
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    store = WindowStore(cfg.out_dir, args.dataset)
+    names, sfreq = store.channels(0), store.sfreq(0)
+    adjacency = distance_adjacency(names)
+    degree = (adjacency > 0).sum(axis=1)
+    device = pick_device(args.device)
+    print(f"{args.dataset}: {len(names)} electrodes at {sfreq:g} Hz; each tied to {degree.min()}-{degree.max()} "
+          f"neighbours (median {int(np.median(degree))}); running on {device}")
+    rng = np.random.default_rng(args.seed)
+    picks = np.sort(rng.choice(len(store), size=min(args.windows, len(store)), replace=False))
+    x = torch.tensor(np.asarray(store.batch(picks)), dtype=torch.float32)
+    a = torch.tensor(adjacency).to(device)
+    rows = []
+    for variant, edges in (("full", "distance"), ("full", "correlation"), ("cnn_only", "distance"),
+                           ("gnn_only", "distance")):
+        torch.manual_seed(args.seed)
+        model = Encoder(sfreq=sfreq, variant=variant, edges=edges).to(device).eval()
+        out, t0 = [], time.time()
+        with torch.no_grad():
+            for i in range(0, len(x), 256):
+                out.append(model(x[i: i + 256].to(device), a).cpu())
+        out = torch.cat(out)
+        rows.append(dict(variant=variant, edges=edges, parameters=count_parameters(model),
+                         embedding=f"{out.shape[0]} x {out.shape[1]}", finite=bool(torch.isfinite(out).all()),
+                         windows_per_s=int(len(x) / max(time.time() - t0, 1e-6))))
+    print(pd.DataFrame(rows).to_string(index=False))
+    print("\nThe weights are untrained: this checks that the encoder builds and runs on this data, nothing more.")
+    return 0 if all(r["finite"] for r in rows) else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity", "rest-check"):
+    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity", "rest-check", "encoder"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -341,6 +383,10 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("discover", "parity", "rest-check"):
             p.add_argument("--recentre", default="session", choices=["session", "run"],
                            help="measure the features from the whole session's rest, or from each run's own")
+        if name == "encoder":
+            p.add_argument("--windows", type=int, default=2000, help="how many windows to push through")
+            p.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
+            p.add_argument("--seed", type=int, default=0)
         if name in ("discover", "parity", "rest-check"):
             p.add_argument("--rest", default="all", choices=["all", "block"],
                            help="judge states against every idle window, or only the recording's own rest block")
@@ -398,6 +444,8 @@ def main(argv: list[str] | None = None) -> int:
         return parity(args, cfg)
     if args.command == "rest-check":
         return rest_check(args, cfg)
+    if args.command == "encoder":
+        return encoder_check(args, cfg)
     return summary(args.dataset, cfg)
 
 
