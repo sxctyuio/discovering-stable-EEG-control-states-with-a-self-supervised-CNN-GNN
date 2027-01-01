@@ -103,12 +103,18 @@ class DiscoveryConfig:
     # What "rest" the features are measured from: the whole session's, or each
     # run's own (see recentred_tangent).
     recentre: str = "session"
+    # What states are judged against: every idle window, or only the recording's
+    # own rest block (see Session.rest).
+    rest_source: str = "all"
     seed: int = 0
 
 
 # ----------------------------------------------------------------------------
 # data
 # ----------------------------------------------------------------------------
+
+MIN_REST_BLOCK = 100     # windows; 100 windows at 0.5 s steps is about 50 s of rest
+
 
 @dataclass
 class Session:
@@ -124,6 +130,7 @@ class Session:
     artifact_names: tuple[str, ...] = ()
     eye_cleaned: bool = False            # eye activity was subtracted in preprocessing
     leak_power: np.ndarray | None = None  # (n, bands * channels) log power of what was subtracted
+    rest_source: str = "all"
 
     @property
     def eye_columns(self) -> np.ndarray:
@@ -135,9 +142,29 @@ class Session:
         return ~self.windows["post_cue"].to_numpy()
 
     @property
-    def rest(self) -> np.ndarray:
+    def idle(self) -> np.ndarray:
+        """Every window with no task in it, eyes open: the rest block before the
+        trials and the gaps between them."""
         w = self.windows
         return (w["task_free"] & (w["label"] != "eyes_closed")).to_numpy()
+
+    @property
+    def rest_block(self) -> np.ndarray:
+        """The recording's own rest block: eyes open, before any trial."""
+        return self.idle & (self.windows["trial"] < 0).to_numpy()
+
+    @property
+    def rest(self) -> np.ndarray:
+        """What states are judged against (DiscoveryConfig.rest_source).
+
+        "all":   every idle window. In a cued recording about 85 % of these are
+                 the few seconds between one task and the next.
+        "block": the rest block only. A session whose block has fewer than
+                 MIN_REST_BLOCK windows falls back to "all".
+        """
+        if self.rest_source == "block" and self.rest_block.sum() >= MIN_REST_BLOCK:
+            return self.rest_block
+        return self.idle
 
     @property
     def in_task(self) -> np.ndarray:
@@ -195,7 +222,7 @@ def recentred_tangent(cov: np.ndarray, rest: np.ndarray, runs: np.ndarray, recen
 
 
 def load_session(store: WindowStore, subject: str, session: str, chunk: int = 1000,
-                 recentre: str = "session") -> Session:
+                 recentre: str = "session", rest_source: str = "all") -> Session:
     sel = store.select(f"subject == '{subject}' and session == '{session}'")
     if len(sel) == 0:
         raise ValueError(f"no windows for subject {subject} session {session}")
@@ -222,10 +249,16 @@ def load_session(store: WindowStore, subject: str, session: str, chunk: int = 10
         art_names = tuple(parts[0][1])
         if meta.get("eog_regression"):
             leak = leak_band_power(wide, meta)
-    return Session(session, w, tangent, np.concatenate(bp), art, high, meta["eeg_names"],
-                   float(meta["window"]["step_s"]), float(meta["window"]["length_s"]),
-                   artifact_names=art_names, eye_cleaned=bool(meta.get("eog_regression")),
-                   leak_power=leak)
+    if rest_source not in ("all", "block"):
+        raise ValueError("rest_source must be 'all' or 'block'")
+    out = Session(session, w, tangent, np.concatenate(bp), art, high, meta["eeg_names"],
+                  float(meta["window"]["step_s"]), float(meta["window"]["length_s"]),
+                  artifact_names=art_names, eye_cleaned=bool(meta.get("eog_regression")),
+                  leak_power=leak, rest_source=rest_source)
+    if rest_source == "block" and out.rest_block.sum() < MIN_REST_BLOCK:
+        log.warning("%s sub-%s ses-%s: the rest block has only %d windows; judging against every idle window",
+                    store.dataset, subject, session, int(out.rest_block.sum()))
+    return out
 
 
 def leak_band_power(wide: WindowStore, meta: dict) -> np.ndarray:
@@ -605,11 +638,11 @@ def discover_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig) -> 
     summary["fates"] is scoring only: for each label, where its task windows
     of the first session ended up (see window_fates)."""
     first, later = sessions_of(store, subject)
-    s1 = load_session(store, subject, first, recentre=cfg.recentre)
+    s1 = load_session(store, subject, first, recentre=cfg.recentre, rest_source=cfg.rest_source)
     model = fit_model(s1, cfg)
     r1 = model.apply(s1)
     a1, ep1 = r1.assign, episodes(s1, r1.assign)
-    s2 = load_session(store, subject, later[0], recentre=cfg.recentre) if later else None
+    s2 = load_session(store, subject, later[0], recentre=cfg.recentre, rest_source=cfg.rest_source) if later else None
     r2 = ep2 = None
     if s2 is not None:
         r2 = model.apply(s2, refit_rest=True)

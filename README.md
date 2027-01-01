@@ -483,6 +483,17 @@ default. On the simulated data, which has no drift within a session, it
 changes little up to discovery's clusters and costs some agreement at the
 last step (0.49 to 0.36 on two subjects).
 
+`--rest block` (on `discover`, `parity` and `rest-check`) judges states against
+the recording's own rest block alone (eyes open, before the trials) instead of
+every idle window. It is off by default, for a reason the simulation makes
+plain: the block is one unbroken minute or two, its windows overlap and
+resemble each other, so they fall into a few clusters and nearly every other
+cluster then counts as rare in rest (63 of 72 clusters on the simulated data,
+against 20 with every idle window). The test stops testing. The candidates
+and the veto's verdicts were unchanged there (5 candidates either way), since
+the other tests still apply. A session whose block has fewer than 100 windows
+falls back to every idle window.
+
 ## Eye removal
 
 ```bash

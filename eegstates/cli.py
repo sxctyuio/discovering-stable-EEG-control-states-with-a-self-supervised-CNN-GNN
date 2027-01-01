@@ -172,7 +172,7 @@ def discover(args, cfg: Config) -> int:
     dcfg = DiscoveryConfig(novelty=args.novelty, k=args.k, max_rest_ratio=args.max_rest_ratio,
                            novelty_percentile=args.novelty_percentile,
                            n_components=args.components, min_run_s=args.min_run_s,
-                           eye_veto=args.eye_veto, recentre=args.recentre, seed=args.seed)
+                           eye_veto=args.eye_veto, recentre=args.recentre, rest_source=args.rest, seed=args.seed)
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     clusters, table, fates = run_discovery(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
                                            results_dir=args.results_dir, cfg=dcfg)
@@ -263,7 +263,7 @@ def parity(args, cfg: Config) -> int:
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     from .discovery import DiscoveryConfig
     table, clusters = run_ladder(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
-                                 results_dir=args.results_dir, cfg=DiscoveryConfig(recentre=args.recentre))
+                                 results_dir=args.results_dir, cfg=DiscoveryConfig(recentre=args.recentre, rest_source=args.rest))
     measures = [c for c in ("n_states", "ari_s1", "ari_s2", "ami_s1", "ami_s2") if c in table]
     print("\nclass agreement, from the baseline to discovery one step at a time (mean over subjects)")
     with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
@@ -293,7 +293,7 @@ def rest_check(args, cfg: Config) -> int:
     subjects = [f"{s:03d}" for s in args.subjects] if args.subjects else None
     from .discovery import DiscoveryConfig
     by_delay, table = run_rest_check(cfg.out_dir, args.dataset, role=args.role, subjects=subjects,
-                                     results_dir=args.results_dir, cfg=DiscoveryConfig(recentre=args.recentre))
+                                     results_dir=args.results_dir, cfg=DiscoveryConfig(recentre=args.recentre, rest_source=args.rest))
     with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
         print("\nper subject (agreement between a window's cluster and ...; 0 = none)")
         print("  task: its own class, for task windows   after / before: the class of the trial before / after,")
@@ -341,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("discover", "parity", "rest-check"):
             p.add_argument("--recentre", default="session", choices=["session", "run"],
                            help="measure the features from the whole session's rest, or from each run's own")
+        if name in ("discover", "parity", "rest-check"):
+            p.add_argument("--rest", default="all", choices=["all", "block"],
+                           help="judge states against every idle window, or only the recording's own rest block")
         if name in ("parity", "rest-check"):
             p.add_argument("--role", default="train", choices=["train", "test", "all"])
             p.add_argument("--subjects", type=int, nargs="+", default=None)

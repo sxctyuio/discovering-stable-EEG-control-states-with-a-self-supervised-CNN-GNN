@@ -118,6 +118,20 @@ def test_recentring_per_run_removes_a_drift_between_runs():
         discovery.recentred_tangent(cov, rest, runs, "trial")
 
 
+def test_rest_can_be_the_rest_block_alone():
+    n = 400
+    s = _session(["00"] * 150 + ["01"] * 250, np.arange(n) * 0.5, [False] * n)
+    s.windows["task_free"] = np.r_[np.ones(150, bool), np.arange(250) % 2 == 0]
+    s.windows["trial"] = np.r_[np.full(150, -1), np.arange(250) // 10]
+    s.windows["label"] = np.r_[["eyes_closed"] * 30, ["eyes_open"] * 120, [""] * 250]
+    assert s.idle.sum() == 120 + 125 and s.rest_block.sum() == 120
+    assert np.array_equal(s.rest, s.idle)                       # the default: every idle window
+    s.rest_source = "block"
+    assert np.array_equal(s.rest, s.rest_block) and not s.rest[150:].any()
+    s.windows.loc[:99, "label"] = "eyes_closed"                 # a block too short to judge by: back to every idle window
+    assert s.rest_block.sum() == 50 and np.array_equal(s.rest, s.idle)
+
+
 def test_artifact_level_is_one_sided():
     rng = np.random.default_rng(0)
     f = rng.standard_normal((600, 3))

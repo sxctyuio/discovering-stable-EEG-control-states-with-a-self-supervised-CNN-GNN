@@ -91,7 +91,7 @@ def rest_check_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | 
     """(lingering by delay, one summary row) for a subject's first session."""
     cfg = cfg or DiscoveryConfig()
     first, _ = sessions_of(store, subject)
-    s = load_session(store, subject, first, recentre=cfg.recentre)
+    s = load_session(store, subject, first, recentre=cfg.recentre, rest_source=cfg.rest_source)
     raw = fit_model(s, cfg).apply(s).raw
     w = s.windows
     folder = store.dir / f"sub-{subject}" / f"ses-{first}"
@@ -99,7 +99,7 @@ def rest_check_subject(store: WindowStore, subject: str, cfg: DiscoveryConfig | 
                                       na_values={"cue_s": [""]})
                 for run in sorted(set(w["run"].astype(str)))}
     near = neighbours(w, segments)
-    between = s.rest & s.use & (w["trial"] >= 0).to_numpy()
+    between = s.idle & ~s.rest_block & s.use
     table = lingering_table(raw[between], near["delay_s"].to_numpy()[between],
                             near["after"].to_numpy()[between], near["before"].to_numpy()[between])
     table.insert(0, "subject", subject)
