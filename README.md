@@ -445,6 +445,52 @@ CNN never mixes electrodes, a change at one electrode reaches its neighbours
 through the graph and no one else, and reordering the electrodes changes
 nothing.
 
+## Training the encoder and Gate A (Phase 3)
+
+```bash
+python -m eegstates pretrain --data eegmmi bnci2a@data/processed_clean
+python -m eegstates pretrain --data eegmmi bnci2a@data/processed_clean --variant cnn_only
+python -m eegstates pretrain --data eegmmi bnci2a@data/processed_clean --variant gnn_only
+python -m eegstates probe --dataset bnci2a --out-dir data/processed_clean --models models/full_seed0.pt models/cnn_only_seed0.pt models/gnn_only_seed0.pt
+```
+
+**Training** uses no labels. Part of each window is hidden and the encoder
+has to rebuild the missing signal. One of three ways of hiding per window:
+
+| Hidden | Why |
+| --- | --- |
+| A fifth of the electrodes, for the whole window | The only way back is through the neighbours, which is what the graph is for |
+| 0.4 s in the middle, on every electrode | Filling a gap in time |
+| The last 0.5 s, on every electrode | Forecasting the next stretch from the current one |
+
+`--data` takes dataset names, or `name@folder` for one prepared somewhere
+else; batches are drawn from each in proportion to its size, and each dataset
+brings its own electrode graph. For a dataset with two recording days only
+the first is trained on. Each epoch prints `explained` on held-out subjects,
+per way of hiding: 0 is what guessing the mean gets, 1 is a perfect rebuild.
+Checkpoints go to `models/` (not committed), with a `.json` beside each
+holding the settings and the training history. The ablation variants are
+widened to the full model's parameter count (within 2 %).
+
+**The probe** is Gate A. The encoder is frozen; per subject a linear
+classifier is fitted on the first day's task windows and tested on the
+second day's. It reads each electrode's features averaged over the window.
+Besides the checkpoints it scores two references through the same
+classifier: the same network untrained, and covariance features. Gate A
+passes if the full model beats both ablations; whether it beats covariance
+features says whether the encoder has earned its place at all.
+
+Not trained yet: the encoder's last two layers, which weigh the electrodes
+and squeeze them into one 128-number embedding. Rebuilding hidden signal
+never passes through them, and as built a node does not know where on the
+head it sits. Discovery needs that embedding, so both are the next step.
+
+On the simulated data, after two minutes of training on a CPU, the full model
+rebuilds hidden electrodes at 0.62 explained and the no-graph variant at 0.00,
+as designed; spans and the future stay near 0.05; and the probe reads 0.42
+from the trained network against 0.31 untrained and 0.90 from covariance
+features. That last gap is the thing to watch on real data.
+
 ## Where discovery loses the classes
 
 ```bash

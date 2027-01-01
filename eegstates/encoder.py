@@ -109,7 +109,7 @@ class BandPowerNodes(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, t = x.shape
         spec = torch.stft(x.reshape(b * c, t), self.n_fft, self.hop, window=self.window, return_complex=True)
-        power = spec.abs().pow(2).transpose(1, 2)               # (b*c, frames, freqs)
+        power = spec.abs().pow(2).transpose(1, 2)[:, : t // self.hop]    # (b*c, steps, freqs)
         bands = power @ self.bands.T / self.bands.sum(dim=1)    # mean power per band
         return self.project(torch.log(bands + 1e-8)).reshape(b, c, -1, self.project.out_features)
 
@@ -141,6 +141,8 @@ class Encoder(nn.Module):
         if edges not in ("distance", "correlation"):
             raise ValueError("edges must be distance or correlation")
         self.variant, self.edges = variant, edges
+        self.config = dict(sfreq=sfreq, dim=dim, embed_dim=embed_dim, graph_layers=graph_layers,
+                           variant=variant, edges=edges, dropout=dropout)
         self.nodes = BandPowerNodes(sfreq, dim) if variant == "gnn_only" else ElectrodeCNN(dim, dropout=dropout)
         self.graph = nn.ModuleList([] if variant == "cnn_only" else
                                    [GraphLayer(dim, dropout) for _ in range(graph_layers)])
@@ -165,19 +167,42 @@ class Encoder(nn.Module):
         corr = corr * (1 - torch.eye(corr.shape[-1], device=corr.device))
         return normalise_adjacency(corr)
 
-    def forward(self, x: torch.Tensor, adjacency: torch.Tensor | None = None,
-                return_nodes: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    def sequence(self, x: torch.Tensor, adjacency: torch.Tensor | None = None,
+                 hidden: torch.Tensor | None = None, token: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Everything up to the readout: (per node and step, per node).
+
+        `hidden` (batch, electrodes, steps), true where the input was hidden from
+        the model, and `token`, a vector that stands in for the features there:
+        used in pretraining (see pretrain.py), absent otherwise.
+        """
         h = self.node_features(x)
+        if hidden is not None:
+            h = torch.where(hidden.unsqueeze(-1), token.to(h.dtype), h)
         if len(self.graph):
             a = self.adjacency_for(h, adjacency)
             for layer in self.graph:
                 h = layer(h, a)
         b, c, steps, dim = h.shape
-        _, last = self.time(h.reshape(b * c, steps, dim))       # over time, per node
-        nodes = last[-1].reshape(b, c, dim)
+        out, last = self.time(h.reshape(b * c, steps, dim))     # over time, per node
+        return out.reshape(b, c, steps, dim), last[-1].reshape(b, c, dim)
+
+    def forward(self, x: torch.Tensor, adjacency: torch.Tensor | None = None,
+                return_nodes: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        _, nodes = self.sequence(x, adjacency)
         weights = torch.softmax(self.attend(nodes), dim=1)      # which electrodes matter for this window
         embedding = self.project((weights * nodes).sum(dim=1))
         return (embedding, nodes) if return_nodes else embedding
+
+
+def matched(variant: str, target: int, sfreq: float = 160.0, **kwargs) -> "Encoder":
+    """The variant at the width whose parameter count comes closest to `target`,
+    so the ablations compare designs and not sizes."""
+    best = None
+    for dim in range(16, 257, 8):
+        n = count_parameters(Encoder(sfreq=sfreq, dim=dim, variant=variant, **kwargs))
+        if best is None or abs(n - target) < abs(best[1] - target):
+            best = (dim, n)
+    return Encoder(sfreq=sfreq, dim=best[0], variant=variant, **kwargs)
 
 
 def count_parameters(model: nn.Module) -> int:

@@ -351,10 +351,48 @@ def encoder_check(args, cfg: Config) -> int:
     return 0 if all(r["finite"] for r in rows) else 1
 
 
+def pretrain_command(args, cfg: Config) -> int:
+    try:
+        from .pretrain import PretrainConfig, pretrain
+    except ImportError as err:
+        print(f"{err}\nThis needs PyTorch and scikit-learn. Install them with:  pip install -e '.[baselines]'")
+        return 1
+    settings = PretrainConfig(variant=args.variant, edges=args.edges, epochs=args.epochs, steps=args.steps,
+                              batch_size=args.batch_size, lr=args.lr, seed=args.seed, device=args.device)
+    name = args.name or (args.variant if args.edges == "distance" else f"{args.variant}_{args.edges}")
+    path = Path(args.models_dir) / f"{name}_seed{args.seed}.pt"
+    checkpoint = pretrain(args.data, cfg.out_dir, path, settings)
+    last = checkpoint["history"][-1]
+    print(f"\n{path}: {checkpoint['parameters']} parameters, {args.epochs} epochs")
+    print("explained on held-out subjects (0 = guessing the mean, 1 = perfect): "
+          + ", ".join(f"{k} {v:.2f}" for k, v in last.items() if k not in ("epoch", "train_loss", "seconds")))
+    return 0
+
+
+def probe_command(args, cfg: Config) -> int:
+    try:
+        from .pretrain import probe
+    except ImportError as err:
+        print(f"{err}\nThis needs PyTorch and scikit-learn. Install them with:  pip install -e '.[baselines]'")
+        return 1
+    if not (Path(cfg.out_dir) / args.dataset / "windows.csv").exists():
+        return summary(args.dataset, cfg)
+    table = probe(cfg.out_dir, args.dataset, args.models, role=args.role, device=args.device, seed=args.seed,
+                  results_dir=args.results_dir)
+    with pd.option_context("display.width", 200, "display.float_format", "{:.3f}".format):
+        print("\nlinear probe: fitted on the first day's task windows, tested on the second day's")
+        print("\nshare of test trials correct, per subject")
+        print(table.pivot(index="model", columns="subject", values="trial_acc").to_string())
+        print("\nmean over subjects")
+        print(table.groupby("model")[["window_acc", "trial_acc", "chance"]].mean()
+              .sort_values("trial_acc", ascending=False).to_string())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="eegstates")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity", "rest-check", "encoder"):
+    for name in ("prep", "summary", "baseline", "discover", "artifact-check", "parity", "rest-check", "encoder", "probe"):
         p = sub.add_parser(name)
         p.add_argument("--dataset", required=True, choices=sorted(LOADERS))
         p.add_argument("--config", default=None, help="YAML file; defaults are used without it")
@@ -383,6 +421,12 @@ def main(argv: list[str] | None = None) -> int:
         if name in ("discover", "parity", "rest-check"):
             p.add_argument("--recentre", default="session", choices=["session", "run"],
                            help="measure the features from the whole session's rest, or from each run's own")
+        if name == "probe":
+            p.add_argument("--models", nargs="*", default=[], help="checkpoints written by pretrain")
+            p.add_argument("--role", default="train", choices=["train", "test", "all"])
+            p.add_argument("--device", default="auto")
+            p.add_argument("--seed", type=int, default=0)
+            p.add_argument("--results-dir", default="results/probe")
         if name == "encoder":
             p.add_argument("--windows", type=int, default=2000, help="how many windows to push through")
             p.add_argument("--device", default="auto", help="auto, cpu, mps or cuda")
@@ -418,6 +462,21 @@ def main(argv: list[str] | None = None) -> int:
                            help="may the eye channels veto a state? auto: yes, unless the data is eye-cleaned")
             p.add_argument("--seed", type=int, default=0)
             p.add_argument("--results-dir", default="results/discovery")
+    p = sub.add_parser("pretrain")
+    p.add_argument("--data", nargs="+", required=True,
+                   help="datasets to train on: a name, or name@folder for one prepared somewhere else")
+    p.add_argument("--config", default=None)
+    p.add_argument("--out-dir", default=None, help="where datasets given by name alone were prepared")
+    p.add_argument("--variant", default="full", choices=["full", "cnn_only", "gnn_only"])
+    p.add_argument("--edges", default="distance", choices=["distance", "correlation"])
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--steps", type=int, default=500, help="batches per epoch")
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--name", default=None, help="file name for the checkpoint; the variant by default")
+    p.add_argument("--models-dir", default="models")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -446,6 +505,10 @@ def main(argv: list[str] | None = None) -> int:
         return rest_check(args, cfg)
     if args.command == "encoder":
         return encoder_check(args, cfg)
+    if args.command == "pretrain":
+        return pretrain_command(args, cfg)
+    if args.command == "probe":
+        return probe_command(args, cfg)
     return summary(args.dataset, cfg)
 
 
