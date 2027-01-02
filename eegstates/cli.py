@@ -357,9 +357,10 @@ def pretrain_command(args, cfg: Config) -> int:
     except ImportError as err:
         print(f"{err}\nThis needs PyTorch and scikit-learn. Install them with:  pip install -e '.[baselines]'")
         return 1
-    settings = PretrainConfig(variant=args.variant, edges=args.edges, epochs=args.epochs, steps=args.steps,
+    settings = PretrainConfig(variant=args.variant, edges=args.edges, target=args.target, epochs=args.epochs,
+                              steps=args.steps,
                               batch_size=args.batch_size, lr=args.lr, seed=args.seed, device=args.device)
-    name = args.name or (args.variant if args.edges == "distance" else f"{args.variant}_{args.edges}")
+    name = args.name or "_".join([args.variant, args.target] + ([args.edges] if args.edges != "distance" else []))
     path = Path(args.models_dir) / f"{name}_seed{args.seed}.pt"
     checkpoint = pretrain(args.data, cfg.out_dir, path, settings)
     last = checkpoint["history"][-1]
@@ -469,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-dir", default=None, help="where datasets given by name alone were prepared")
     p.add_argument("--variant", default="full", choices=["full", "cnn_only", "gnn_only"])
     p.add_argument("--edges", default="distance", choices=["distance", "correlation"])
+    p.add_argument("--target", default="power", choices=["power", "signal", "both"],
+                   help="what to rebuild at the hidden places: rhythm strength, the raw signal, or both")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--steps", type=int, default=500, help="batches per epoch")
     p.add_argument("--batch-size", type=int, default=128)

@@ -93,25 +93,38 @@ class ElectrodeCNN(nn.Module):
         return h.reshape(b, c, h.shape[1], h.shape[2]).transpose(2, 3)
 
 
-class BandPowerNodes(nn.Module):
-    """The "gnn_only" stand-in for the CNN: each node starts from its log power in
-    four bands, in half-second frames a tenth of a second apart."""
+class StepBandPower(nn.Module):
+    """(batch, electrodes, samples) -> (batch, electrodes, steps, bands): log power
+    in the four bands, in half-second frames a tenth of a second apart, each
+    centred on its step. No weights."""
 
-    def __init__(self, sfreq: float, dim: int = 64):
+    def __init__(self, sfreq: float):
         super().__init__()
         self.n_fft, self.hop = int(round(sfreq / 2)), int(round(sfreq / 10))
         freqs = torch.fft.rfftfreq(self.n_fft, 1 / sfreq)
         self.register_buffer("bands", torch.stack([((freqs >= lo) & (freqs < hi)).float()
                                                    for lo, hi in BANDS.values()]), persistent=False)
         self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
-        self.project = nn.Linear(len(BANDS), dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, t = x.shape
         spec = torch.stft(x.reshape(b * c, t), self.n_fft, self.hop, window=self.window, return_complex=True)
         power = spec.abs().pow(2).transpose(1, 2)[:, : t // self.hop]    # (b*c, steps, freqs)
         bands = power @ self.bands.T / self.bands.sum(dim=1)    # mean power per band
-        return self.project(torch.log(bands + 1e-8)).reshape(b, c, -1, self.project.out_features)
+        return torch.log(bands + 1e-8).reshape(b, c, -1, len(BANDS))
+
+
+class BandPowerNodes(nn.Module):
+    """The "gnn_only" stand-in for the CNN: each node starts from its log band
+    power over time (StepBandPower)."""
+
+    def __init__(self, sfreq: float, dim: int = 64):
+        super().__init__()
+        self.power = StepBandPower(sfreq)
+        self.project = nn.Linear(len(BANDS), dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(self.power(x))
 
 
 class GraphLayer(nn.Module):

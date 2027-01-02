@@ -9,14 +9,28 @@ the missing signal. Three ways of hiding, one per window, chosen at random:
     future       the last 0.5 s, on every electrode: forecasting the next
                  stretch from the current one, the pretext task of Tang et al.
 
+What it has to rebuild (PretrainConfig.target):
+
+    "power"   the strength of the rhythm at the hidden places: log power in four
+              frequency bands, per electrode, every tenth of a second. The
+              default. Imagery classes differ in rhythm strength, and rebuilding
+              the raw signal turned out not to teach that: on BCI IV 2a its
+              features probed at 0.54 against 0.65 for covariance features.
+    "signal"  the raw signal, sample by sample
+    "both"    the two losses added
+
 Hidden samples are zeroed on the way in, and the features at those electrode
 and time positions are replaced by a learned "nothing here" vector, so the
 convolutions cannot leak the answer across the edge of a hidden stretch. A
 small decoder turns the encoder's per-electrode, per-step output back into
-signal, and the loss is the squared error on the hidden samples only.
+the target, and the loss is the squared error at the hidden places only.
 
-The number to watch is `explained`: 1 - error / variance of the hidden signal.
-0 is what guessing the mean gets; 1 is a perfect rebuild.
+The number to watch is `explained`: 1 - error / variance of the hidden target.
+0 is what guessing the mean gets; 1 is a perfect rebuild. For power the mean
+is taken per band, so knowing that slow rhythms are stronger than fast ones
+earns nothing. A power frame is half a second long, so at the edge of a hidden
+span or of the hidden future it overlaps signal the encoder can see; only
+hidden electrodes are hidden completely.
 
 No label is used, and for a dataset with two recording days only the first is
 trained on, so the second stays untouched for the replication tests.
@@ -56,7 +70,8 @@ from torch import nn
 
 from .baselines import sessions_of, subjects_with_role, task_windows
 from .eegnet import pick_device
-from .encoder import Encoder, count_parameters, distance_adjacency, matched
+from .encoder import Encoder, StepBandPower, count_parameters, distance_adjacency, matched
+from .features import BANDS
 from .store import WindowStore
 
 log = logging.getLogger(__name__)
@@ -68,6 +83,7 @@ KINDS = ["electrodes", "span", "future"]
 class PretrainConfig:
     variant: str = "full"
     edges: str = "distance"
+    target: str = "power"              # what to rebuild: power, signal or both
     match_size: bool = True            # ablation variants are widened to the full model's parameter count
     epochs: int = 10
     steps: int = 500                   # batches per epoch
@@ -85,22 +101,38 @@ class PretrainConfig:
 
 class Pretrainer(nn.Module):
     """The encoder plus what training needs and nothing later uses: the stand-in
-    vector for hidden positions and the decoder back to signal."""
+    vector for hidden positions and the decoders back to signal and to power."""
 
-    def __init__(self, encoder: Encoder, samples_per_step: int = 16):
+    def __init__(self, encoder: Encoder, target: str = "power", samples_per_step: int = 16):
         super().__init__()
+        if target not in ("power", "signal", "both"):
+            raise ValueError("target must be power, signal or both")
         dim = encoder.config["dim"]
-        self.encoder = encoder
+        self.encoder, self.target, self.samples_per_step = encoder, target, samples_per_step
         self.token = nn.Parameter(torch.zeros(dim))
-        self.decode = nn.Sequential(nn.Linear(dim, dim), nn.ELU(), nn.Linear(dim, samples_per_step))
-        self.samples_per_step = samples_per_step
+        if target in ("signal", "both"):
+            self.decode = nn.Sequential(nn.Linear(dim, dim), nn.ELU(), nn.Linear(dim, samples_per_step))
+        if target in ("power", "both"):
+            self.band_power = StepBandPower(encoder.config["sfreq"])
+            self.decode_power = nn.Sequential(nn.Linear(dim, dim), nn.ELU(), nn.Linear(dim, len(BANDS)))
 
-    def forward(self, x: torch.Tensor, adjacency: torch.Tensor, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """(rebuilt signal, which samples were hidden), both (batch, electrodes, samples)."""
+    def forward(self, x: torch.Tensor, adjacency: torch.Tensor, hidden: torch.Tensor) -> dict:
+        """What was rebuilt and what it should have been, for each target in use:
+        out[name] = (rebuilt, truth, where it was hidden)."""
         b, c, t = x.shape
         gone = hidden.repeat_interleave(self.samples_per_step, dim=-1)
         seq, _ = self.encoder.sequence(x.masked_fill(gone, 0.0), adjacency, hidden, self.token)
-        return self.decode(seq).reshape(b, c, t), gone
+        out = {}
+        if self.target in ("signal", "both"):
+            out["signal"] = (self.decode(seq).reshape(b, c, t), x, gone)
+        if self.target in ("power", "both"):
+            with torch.no_grad():
+                truth = self.band_power(x)
+                # Per band, over this batch: zero mean, unit spread. The model is
+                # scored on what varies, not on each band's usual level.
+                truth = (truth - truth.mean(dim=(0, 1, 2), keepdim=True)) / truth.std(dim=(0, 1, 2), keepdim=True).clamp_min(1e-6)
+            out["power"] = (self.decode_power(seq), truth, hidden.unsqueeze(-1).expand_as(truth))
+        return out
 
 
 def make_masks(batch: int, electrodes: int, steps: int, step_s: float, cfg: PretrainConfig,
@@ -123,13 +155,14 @@ def make_masks(batch: int, electrodes: int, steps: int, step_s: float, cfg: Pret
     return hidden, kind
 
 
-def explained(x: torch.Tensor, rebuilt: torch.Tensor, gone: torch.Tensor, kind: torch.Tensor) -> dict[str, float]:
-    """Per way of hiding: 1 - squared error / variance, over the hidden samples."""
+def explained(truth: torch.Tensor, rebuilt: torch.Tensor, gone: torch.Tensor, kind: torch.Tensor) -> dict[str, float]:
+    """Per way of hiding: 1 - squared error / variance, over the hidden places."""
     out = {}
+    shape = (-1,) + (1,) * (gone.dim() - 1)
     for k, name in enumerate(KINDS):
-        m = gone & (kind == k).view(-1, 1, 1).to(gone.device)
+        m = gone & (kind == k).view(shape).to(gone.device)
         if m.any():
-            target = x[m]
+            target = truth[m]
             out[name] = float(1 - ((rebuilt[m] - target) ** 2).mean() / target.var().clamp_min(1e-8))
     return out
 
@@ -235,28 +268,34 @@ def pretrain(specs: list[str], default_dir: str, path: str | Path, cfg: Pretrain
     if len(rates) != 1:
         raise ValueError(f"the datasets differ in sampling rate: {sorted(rates)}")
     sfreq = rates.pop()
-    model = Pretrainer(build_encoder(cfg, sfreq)).to(device)
+    model = Pretrainer(build_encoder(cfg, sfreq), cfg.target).to(device)
+    main = "power" if cfg.target in ("power", "both") else "signal"
     step_s = model.samples_per_step / sfreq
     optimiser = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, max_lr=cfg.lr, total_steps=cfg.epochs * cfg.steps)
     weights = np.array([len(s.train) for s in sources], dtype=float)
     weights /= weights.sum()
-    log.info("%s, %d parameters, on %s; training windows: %s", cfg.variant, count_parameters(model.encoder), device,
+    log.info("%s rebuilding %s, %d parameters, on %s; training windows: %s", cfg.variant, cfg.target,
+             count_parameters(model.encoder), device,
              ", ".join(f"{s.name} {len(s.train)} ({len(s.names)} electrodes)" for s in sources))
 
     def run(source: Source, x: torch.Tensor, train: bool) -> tuple[float, dict]:
         x = x.to(device)
         hidden, kind = make_masks(len(x), x.shape[1], x.shape[2] // model.samples_per_step, step_s, cfg, generator)
         hidden = hidden.to(device)
-        rebuilt, gone = model(x, source.adjacency, hidden)
-        loss = ((rebuilt - x) ** 2)[gone].mean()
+        parts = model(x, source.adjacency, hidden)
+        loss = sum(((rebuilt - truth) ** 2)[gone].mean() for rebuilt, truth, gone in parts.values())
         if train:
             optimiser.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimiser.step()
             schedule.step()
-        return float(loss.detach()), explained(x.detach(), rebuilt.detach(), gone, kind)
+        scores = {}
+        for name, (rebuilt, truth, gone) in parts.items():
+            for k, v in explained(truth.detach(), rebuilt.detach(), gone, kind).items():
+                scores[k if name == main else f"{k}_{name}"] = v
+        return float(loss.detach()), scores
 
     feeder = Feeder(sources, weights, cfg.batch_size, cfg.epochs * cfg.steps, cfg.seed)
     history = []
@@ -277,9 +316,8 @@ def pretrain(specs: list[str], default_dir: str, path: str | Path, cfg: Pretrain
                 pool = source.val if len(source.val) else source.train
                 scores = [run(source, source.batch(rng.choice(pool, size=min(cfg.batch_size, len(pool)), replace=False)),
                               train=False)[1] for _ in range(cfg.val_batches)]
-                for name in KINDS:
-                    values = [s[name] for s in scores if name in s]
-                    row[f"{source.name}_{name}"] = float(np.mean(values)) if values else float("nan")
+                for name in sorted({k for s in scores for k in s}, key=lambda k: (k.count("_"), KINDS.index(k.split("_")[0]))):
+                    row[f"{source.name}_{name}"] = float(np.mean([s[name] for s in scores if name in s]))
         history.append(row)
         timing = ("epoch", "train_loss", "seconds", "waiting_for_data", "windows_per_s")
         log.info("epoch %d/%d  loss %.3f  explained on held-out subjects: %s  (%.0f s, %d windows/s; %.0f s of it "
@@ -344,12 +382,16 @@ def probe(out_dir: str, dataset: str, models: list[str], role: str = "train", de
         raise ValueError(f"no '{role}' subjects in {dataset}; has prep been run?")
     dev = pick_device(device)
     adjacency = torch.tensor(distance_adjacency(store.channels(0))).to(dev)
-    encoders = {}
+    encoders, done = {}, set()
     for path in models:
         encoders[Path(path).stem] = load_encoder(path, dev)
-    if models:
-        torch.manual_seed(seed)
-        encoders[f"untrained ({Path(models[0]).stem})"] = load_encoder(models[0], dev, trained=False)
+        # The same network with untrained weights, once per design: what that design gives for free.
+        config = torch.load(path, map_location="cpu", weights_only=False)["encoder"]
+        design = (config["variant"], config["edges"], config["dim"])
+        if design not in done:
+            done.add(design)
+            torch.manual_seed(seed)
+            encoders[f"untrained {config['variant']}"] = load_encoder(path, dev, trained=False)
 
     rows = []
     for subject in subjects:
