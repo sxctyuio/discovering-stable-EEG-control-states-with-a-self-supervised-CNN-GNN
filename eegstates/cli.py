@@ -365,7 +365,7 @@ def pretrain_command(args, cfg: Config) -> int:
     last = checkpoint["history"][-1]
     print(f"\n{path}: {checkpoint['parameters']} parameters, {args.epochs} epochs")
     print("explained on held-out subjects (0 = guessing the mean, 1 = perfect): "
-          + ", ".join(f"{k} {v:.2f}" for k, v in last.items() if k not in ("epoch", "train_loss", "seconds")))
+          + ", ".join(f"{k} {v:.2f}" for k, v in last.items() if k not in ("epoch", "train_loss", "seconds", "waiting_for_data", "windows_per_s")))
     return 0
 
 

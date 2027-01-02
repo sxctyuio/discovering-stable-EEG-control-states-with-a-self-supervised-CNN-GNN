@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -156,9 +158,61 @@ class Source:
         self.sfreq = store.sfreq(int(self.train[0]))
         self.names = store.channels(int(self.train[0]))
         self.adjacency = torch.tensor(distance_adjacency(self.names)).to(device)
+        # For fast loading: each window's recording file and first sample, as plain
+        # arrays, so a batch needs no table lookups.
+        self.samples = int(round(store.meta(int(self.train[0]))["window"]["length_s"] * self.sfreq))
+        keys = (w["subject"].astype(str) + "/" + w["session"].astype(str) + "/" + w["run"].astype(str)).to_numpy()
+        self.file_of, self.files = pd.factorize(keys)
+        self.start = np.round(w["start_s"].to_numpy() * self.sfreq).astype(np.int64)
+        self._open: dict[int, np.ndarray] = {}
+
+    def _array(self, code: int) -> np.ndarray:
+        arr = self._open.get(code)
+        if arr is None:
+            subject, session, run = self.files[code].split("/")
+            arr = np.load(self.store.dir / f"sub-{subject}" / f"ses-{session}" / f"run-{run}_enc.npy", mmap_mode="r")
+            self._open[code] = arr
+        return arr
 
     def batch(self, indices: np.ndarray) -> torch.Tensor:
-        return torch.from_numpy(self.store.batch(np.sort(indices)))
+        """(len(indices), electrodes, samples), the same values WindowStore.batch gives."""
+        indices = np.sort(indices)
+        out = np.empty((len(indices), len(self.names), self.samples), dtype=np.float32)
+        for j, i in enumerate(indices):
+            arr = self._array(int(self.file_of[i]))
+            a = min(int(self.start[i]), arr.shape[1] - self.samples)
+            out[j] = arr[:, a: a + self.samples]
+        return torch.from_numpy(out)
+
+
+class Feeder:
+    """Loads training batches on a second thread while the network works on the
+    current one. The order of batches is fixed by the seed, as before."""
+
+    def __init__(self, sources: list[Source], weights: np.ndarray, batch_size: int, total: int, seed: int):
+        self.queue: queue.Queue = queue.Queue(maxsize=8)
+        self.error: BaseException | None = None
+
+        def work():
+            rng = np.random.default_rng(seed)
+            try:
+                for _ in range(total):
+                    k = int(rng.choice(len(sources), p=weights))
+                    source = sources[k]
+                    picks = rng.choice(source.train, size=min(batch_size, len(source.train)), replace=False)
+                    self.queue.put((k, source.batch(picks)))
+            except BaseException as err:           # hand the failure to the training thread
+                self.error = err
+                self.queue.put(None)
+
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def next(self) -> tuple[int, torch.Tensor]:
+        item = self.queue.get()
+        if item is None:
+            raise RuntimeError("loading a training batch failed") from self.error
+        return item
 
 
 def build_encoder(cfg: PretrainConfig, sfreq: float) -> Encoder:
@@ -190,8 +244,8 @@ def pretrain(specs: list[str], default_dir: str, path: str | Path, cfg: Pretrain
     log.info("%s, %d parameters, on %s; training windows: %s", cfg.variant, count_parameters(model.encoder), device,
              ", ".join(f"{s.name} {len(s.train)} ({len(s.names)} electrodes)" for s in sources))
 
-    def run(source: Source, indices: np.ndarray, train: bool) -> tuple[float, dict]:
-        x = source.batch(indices).to(device)
+    def run(source: Source, x: torch.Tensor, train: bool) -> tuple[float, dict]:
+        x = x.to(device)
         hidden, kind = make_masks(len(x), x.shape[1], x.shape[2] // model.samples_per_step, step_s, cfg, generator)
         hidden = hidden.to(device)
         rebuilt, gone = model(x, source.adjacency, hidden)
@@ -204,28 +258,34 @@ def pretrain(specs: list[str], default_dir: str, path: str | Path, cfg: Pretrain
             schedule.step()
         return float(loss.detach()), explained(x.detach(), rebuilt.detach(), gone, kind)
 
+    feeder = Feeder(sources, weights, cfg.batch_size, cfg.epochs * cfg.steps, cfg.seed)
     history = []
     for epoch in range(1, cfg.epochs + 1):
-        t0, losses = time.time(), []
+        t0, losses, waited = time.time(), [], 0.0
         model.train()
         for _ in range(cfg.steps):
-            source = sources[rng.choice(len(sources), p=weights)]
-            losses.append(run(source, rng.choice(source.train, size=min(cfg.batch_size, len(source.train)),
-                                                 replace=False), train=True)[0])
+            t1 = time.time()
+            k, x = feeder.next()
+            waited += time.time() - t1
+            losses.append(run(sources[k], x, train=True)[0])
+        trained = time.time() - t0
         model.eval()
-        row = dict(epoch=epoch, train_loss=float(np.mean(losses)), seconds=round(time.time() - t0, 1))
+        row = dict(epoch=epoch, train_loss=float(np.mean(losses)), seconds=round(trained, 1),
+                   waiting_for_data=round(waited, 1), windows_per_s=round(cfg.steps * cfg.batch_size / trained))
         with torch.no_grad():
             for source in sources:
                 pool = source.val if len(source.val) else source.train
-                scores = [run(source, rng.choice(pool, size=min(cfg.batch_size, len(pool)), replace=False),
+                scores = [run(source, source.batch(rng.choice(pool, size=min(cfg.batch_size, len(pool)), replace=False)),
                               train=False)[1] for _ in range(cfg.val_batches)]
                 for name in KINDS:
                     values = [s[name] for s in scores if name in s]
                     row[f"{source.name}_{name}"] = float(np.mean(values)) if values else float("nan")
         history.append(row)
-        log.info("epoch %d/%d  loss %.3f  explained on held-out subjects: %s  (%.0f s)", epoch, cfg.epochs,
-                 row["train_loss"], "  ".join(f"{k} {v:.2f}" for k, v in row.items()
-                                              if k not in ("epoch", "train_loss", "seconds")), row["seconds"])
+        timing = ("epoch", "train_loss", "seconds", "waiting_for_data", "windows_per_s")
+        log.info("epoch %d/%d  loss %.3f  explained on held-out subjects: %s  (%.0f s, %d windows/s; %.0f s of it "
+                 "waiting for data)", epoch, cfg.epochs, row["train_loss"],
+                 "  ".join(f"{k} {v:.2f}" for k, v in row.items() if k not in timing),
+                 row["seconds"], row["windows_per_s"], row["waiting_for_data"])
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
